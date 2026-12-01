@@ -1,18 +1,11 @@
 import { Injectable, OnApplicationShutdown, OnModuleInit } from "@nestjs/common";
-import { EntitySchema, MikroORM } from "@mikro-orm/core";
+import { MikroORM } from "@mikro-orm/core";
 import { Migrator } from "@mikro-orm/migrations";
 import { PostgreSqlDriver } from "@mikro-orm/postgresql";
 import { loadAppEnv } from "../config/env.config";
 import { StructuredLogger } from "../observability/structured-logger.service";
-
-// Placeholder minimal schema so MikroORM initializes cleanly before Phase 2 adds full domain schemas.
-const BootstrapMetaSchema = new EntitySchema<{ id: number }>({
-  name: "BootstrapMeta",
-  tableName: "_wagering_bootstrap_meta",
-  properties: {
-    id: { type: "integer", primary: true },
-  },
-});
+import { MIGRATIONS_LIST } from "./migrations";
+import { ALL_PERSISTENCE_SCHEMAS } from "./schemas/persistence.schemas";
 
 @Injectable()
 export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
@@ -25,15 +18,14 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
     this.orm = await MikroORM.init<PostgreSqlDriver>({
       driver: PostgreSqlDriver,
       clientUrl: env.DATABASE_URL,
-      entities: [BootstrapMetaSchema],
+      entities: ALL_PERSISTENCE_SCHEMAS,
       extensions: [Migrator],
       pool: {
         min: env.DB_POOL_MIN,
         max: env.DB_POOL_MAX,
       },
       migrations: {
-        path: "./src/infrastructure/persistence/migrations",
-        pathTs: "./src/infrastructure/persistence/migrations",
+        migrationsList: MIGRATIONS_LIST,
         transactional: true,
         allOrNothing: true,
       },

@@ -1,33 +1,21 @@
-import { existsSync, mkdirSync } from "node:fs";
-import { EntitySchema, MikroORM } from "@mikro-orm/core";
+import { MikroORM } from "@mikro-orm/core";
 import { Migrator } from "@mikro-orm/migrations";
 import { PostgreSqlDriver } from "@mikro-orm/postgresql";
 import { loadAppEnv } from "../src/infrastructure/config/env.config";
-
-const BootstrapMetaSchema = new EntitySchema<{ id: number }>({
-  name: "BootstrapMeta",
-  tableName: "_wagering_bootstrap_meta",
-  properties: {
-    id: { type: "integer", primary: true },
-  },
-});
+import { MIGRATIONS_LIST } from "../src/infrastructure/persistence/migrations";
+import { ALL_PERSISTENCE_SCHEMAS } from "../src/infrastructure/persistence/schemas/persistence.schemas";
 
 async function main(): Promise<void> {
   const direction = process.argv[2] ?? "up";
-  const migrationsDir = "./src/infrastructure/persistence/migrations";
-  if (!existsSync(migrationsDir)) {
-    mkdirSync(migrationsDir, { recursive: true });
-  }
-
   const env = loadAppEnv();
+
   const orm = await MikroORM.init<PostgreSqlDriver>({
     driver: PostgreSqlDriver,
     clientUrl: env.DATABASE_URL,
-    entities: [BootstrapMetaSchema],
+    entities: ALL_PERSISTENCE_SCHEMAS,
     extensions: [Migrator],
     migrations: {
-      path: migrationsDir,
-      pathTs: migrationsDir,
+      migrationsList: MIGRATIONS_LIST,
       transactional: true,
       allOrNothing: true,
     },

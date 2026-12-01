@@ -5,6 +5,7 @@ import { SqsService } from "./infrastructure/messaging/sqs.service";
 import { MetricsService } from "./infrastructure/observability/metrics.service";
 import { StructuredLogger } from "./infrastructure/observability/structured-logger.service";
 import { DatabaseService } from "./infrastructure/persistence/database.service";
+import { MikroOrmUnitOfWork } from "./infrastructure/persistence/unit-of-work";
 import { HealthController } from "./presentation/http/controllers/health.controller";
 import { GlobalExceptionFilter } from "./presentation/http/filters/global-exception.filter";
 import { AuthGuard } from "./presentation/http/guards/auth.guard";
@@ -16,6 +17,7 @@ import { CorrelationMiddleware } from "./presentation/http/middleware/correlatio
     StructuredLogger,
     MetricsService,
     DatabaseService,
+    MikroOrmUnitOfWork,
     SqsService,
     ProviderIdentityAdapter,
     {
@@ -31,6 +33,7 @@ import { CorrelationMiddleware } from "./presentation/http/middleware/correlatio
     StructuredLogger,
     MetricsService,
     DatabaseService,
+    MikroOrmUnitOfWork,
     SqsService,
     ProviderIdentityAdapter,
   ],

@@ -112,6 +112,7 @@ export class Wallet {
 
     const balanceBefore = this._balance;
     const balanceAfter = balanceBefore.subtract(cmd.amount);
+    const nextVersion = this._version + 1;
     const at = cmd.occurredAt ?? new Date();
 
     const entry = WalletLedgerEntry.create({
@@ -122,11 +123,12 @@ export class Wallet {
       money: cmd.amount,
       balanceBefore,
       balanceAfter,
+      walletVersion: nextVersion,
       createdAt: at,
     });
 
     this._balance = balanceAfter;
-    this._version += 1;
+    this._version = nextVersion;
     this._updatedAt = this.monotonicTimestamp(at);
 
     return entry;
@@ -140,6 +142,7 @@ export class Wallet {
 
     const balanceBefore = this._balance;
     const balanceAfter = balanceBefore.add(cmd.amount);
+    const nextVersion = this._version + 1;
     const at = cmd.occurredAt ?? new Date();
 
     const entry = WalletLedgerEntry.create({
@@ -150,11 +153,12 @@ export class Wallet {
       money: cmd.amount,
       balanceBefore,
       balanceAfter,
+      walletVersion: nextVersion,
       createdAt: at,
     });
 
     this._balance = balanceAfter;
-    this._version += 1;
+    this._version = nextVersion;
     this._updatedAt = this.monotonicTimestamp(at);
 
     return entry;

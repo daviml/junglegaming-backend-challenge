@@ -14,6 +14,7 @@ export interface CreateLedgerEntryProps {
   money: Money;
   balanceBefore: Money;
   balanceAfter: Money;
+  walletVersion?: number;
   createdAt?: Date;
 }
 
@@ -25,6 +26,8 @@ export interface LedgerEntryState {
   money: Money;
   balanceBefore: Money;
   balanceAfter: Money;
+  walletVersion?: number;
+  seq?: bigint;
   createdAt: Date;
 }
 
@@ -42,6 +45,8 @@ export class WalletLedgerEntry {
     public readonly balanceBefore: Money,
     public readonly balanceAfter: Money,
     public readonly createdAt: Date,
+    public readonly walletVersion?: number,
+    public readonly seq?: bigint,
   ) {}
 
   public static create(props: CreateLedgerEntryProps): WalletLedgerEntry {
@@ -68,6 +73,7 @@ export class WalletLedgerEntry {
       props.balanceBefore,
       props.balanceAfter,
       props.createdAt ?? new Date(),
+      props.walletVersion,
     );
 
     if (!entry.isBalanced()) {
@@ -89,6 +95,8 @@ export class WalletLedgerEntry {
       state.balanceBefore,
       state.balanceAfter,
       state.createdAt,
+      state.walletVersion,
+      state.seq,
     );
   }
 
