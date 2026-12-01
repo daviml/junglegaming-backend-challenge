@@ -1,6 +1,28 @@
-console.log(
-  JSON.stringify({
-    level: "info",
-    msg: "System Checkup CLI stub initialized — full SQL ledger/outbox/DLQ parity checks wired in Phase 3.",
-  }),
-);
+import "reflect-metadata";
+import { NestFactory } from "@nestjs/core";
+import { AppModule } from "../src/app.module";
+import { SystemCheckupService } from "../src/infrastructure/diagnostics/system-checkup.service";
+import { StructuredLogger } from "../src/infrastructure/observability/structured-logger.service";
+
+async function main(): Promise<void> {
+  process.env.LOG_LEVEL = process.env.LOG_LEVEL ?? "warn";
+  const app = await NestFactory.createApplicationContext(AppModule, {
+    logger: new StructuredLogger(),
+  });
+
+  try {
+    const checkup = app.get(SystemCheckupService);
+    const report = await checkup.runFullCheckup();
+    console.log(JSON.stringify(report, null, 2));
+    if (report.overallStatus === "critical") {
+      process.exitCode = 1;
+    }
+  } finally {
+    await app.close();
+  }
+}
+
+main().catch((err: unknown) => {
+  console.error("System checkup failed:", err);
+  process.exit(1);
+});

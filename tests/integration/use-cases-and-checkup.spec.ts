@@ -1,0 +1,490 @@
+import "reflect-metadata";
+import { randomUUID } from "node:crypto";
+import type { INestApplicationContext } from "@nestjs/common";
+import { NestFactory } from "@nestjs/core";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { AppModule } from "../../src/app.module";
+import {
+  ConflictError,
+  ProviderAccessDeniedError,
+  ResourceNotFoundError,
+} from "../../src/application/errors/application.errors";
+import { OpenWalletUseCase } from "../../src/application/use-cases/open-wallet.use-case";
+import { ProcessWagerTransactionUseCase } from "../../src/application/use-cases/process-wager-transaction.use-case";
+import {
+  GetWagerTransactionUseCase,
+  GetWalletUseCase,
+  ListWalletLedgerUseCase,
+} from "../../src/application/use-cases/queries.use-case";
+import { ReconcileWalletUseCase } from "../../src/application/use-cases/reconcile-wallet.use-case";
+import { ResolvePendingReferencesUseCase } from "../../src/application/use-cases/resolve-pending-references.use-case";
+import {
+  FailureCode,
+  WagerTransactionKind,
+  WagerTransactionStatus,
+} from "../../src/domain";
+import { SystemCheckupService } from "../../src/infrastructure/diagnostics/system-checkup.service";
+import { StructuredLogger } from "../../src/infrastructure/observability/structured-logger.service";
+import { DatabaseService } from "../../src/infrastructure/persistence/database.service";
+
+describe("Phase 3 — Application Use Cases, Idempotency, Pending References & Checkup (Real Postgres 17)", () => {
+  let app: INestApplicationContext;
+  let openWallet: OpenWalletUseCase;
+  let getWallet: GetWalletUseCase;
+  let listLedger: ListWalletLedgerUseCase;
+  let getTx: GetWagerTransactionUseCase;
+  let processWager: ProcessWagerTransactionUseCase;
+  let resolvePending: ResolvePendingReferencesUseCase;
+  let reconcileWallet: ReconcileWalletUseCase;
+  let checkup: SystemCheckupService;
+
+  beforeAll(async () => {
+    process.env.LOG_LEVEL = "silent";
+    app = await NestFactory.createApplicationContext(AppModule, {
+      logger: new StructuredLogger(),
+    });
+
+    const db = app.get(DatabaseService);
+    await db.getOrm().getMigrator().up();
+
+    openWallet = app.get(OpenWalletUseCase);
+    getWallet = app.get(GetWalletUseCase);
+    listLedger = app.get(ListWalletLedgerUseCase);
+    getTx = app.get(GetWagerTransactionUseCase);
+    processWager = app.get(ProcessWagerTransactionUseCase);
+    resolvePending = app.get(ResolvePendingReferencesUseCase);
+    reconcileWallet = app.get(ReconcileWalletUseCase);
+    checkup = app.get(SystemCheckupService);
+  });
+
+  afterAll(async () => {
+    if (app) {
+      await app.close();
+    }
+  });
+
+  it("handles wallet creation, BET/WIN/LOSS/REFUND/ROLLBACK, historical replay balance (§7.7), conflicts and provider isolation", async () => {
+    const playerId = `player-uc-${randomUUID()}`;
+    const wallet = await openWallet.execute({
+      playerId,
+      initialBalance: { amount: "1000.00", currency: "BRL" },
+      correlationId: "corr-open",
+    });
+
+    expect(wallet.version).toBe(1);
+    expect(wallet.balance).toEqual({ amount: "1000.00", currency: "BRL" });
+
+    // Duplicate wallet for same player + currency -> ConflictError
+    await expect(
+      openWallet.execute({
+        playerId,
+        initialBalance: { amount: "50.00", currency: "BRL" },
+        correlationId: "corr-dup",
+      }),
+    ).rejects.toBeInstanceOf(ConflictError);
+
+    // 1. BET 25.00 -> balance 975.00
+    const betExtId = `bet-${randomUUID()}`;
+    const betKey = `provider-a:${betExtId}`;
+    const betRes = await processWager.execute({
+      idempotencyKey: betKey,
+      providerId: "provider-a",
+      externalTransactionId: betExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-100",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Bet,
+      money: { amount: "25.00", currency: "BRL" },
+      correlationId: "corr-bet-1",
+      channel: "http",
+    });
+
+    expect(betRes.status).toBe(WagerTransactionStatus.Processed);
+    expect(betRes.balance).toEqual({ amount: "975.00", currency: "BRL" });
+    expect(betRes.idempotentReplay).toBe(false);
+
+    // 2. Subsequent WIN 100.00 changes live balance to 1075.00
+    const winExtId = `win-${randomUUID()}`;
+    const winRes = await processWager.execute({
+      idempotencyKey: `provider-a:${winExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: winExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-100",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Win,
+      money: { amount: "100.00", currency: "BRL" },
+      referenceExternalTransactionId: betExtId,
+      correlationId: "corr-win-1",
+      channel: "http",
+    });
+
+    expect(winRes.status).toBe(WagerTransactionStatus.Processed);
+    expect(winRes.balance).toEqual({ amount: "1075.00", currency: "BRL" });
+
+    // 3. Replaying BET 25.00 MUST return historical observedBalance ("975.00"), NOT "1075.00" (§7.7)!
+    const betReplay = await processWager.execute({
+      idempotencyKey: betKey,
+      providerId: "provider-a",
+      externalTransactionId: betExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-100",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Bet,
+      money: { amount: "25.00", currency: "BRL" },
+      correlationId: "corr-bet-replay",
+      channel: "http",
+    });
+
+    expect(betReplay.idempotentReplay).toBe(true);
+    expect(betReplay.transactionId).toBe(betRes.transactionId);
+    expect(betReplay.balance).toEqual({ amount: "975.00", currency: "BRL" });
+
+    // 4. Same Idempotency-Key with divergent amount -> ConflictError (409)
+    await expect(
+      processWager.execute({
+        idempotencyKey: betKey,
+        providerId: "provider-a",
+        externalTransactionId: betExtId,
+        playerId,
+        walletId: wallet.id,
+        roundId: "round-100",
+        gameId: "fortune-chimp",
+        kind: WagerTransactionKind.Bet,
+        money: { amount: "30.00", currency: "BRL" },
+        correlationId: "corr-conflict",
+        channel: "http",
+      }),
+    ).rejects.toBeInstanceOf(ConflictError);
+
+    // 5. LOSS 0.00 -> PROCESSED, version unchanged, zero ledger entry
+    const beforeLoss = await getWallet.execute(wallet.id);
+    const lossExtId = `loss-${randomUUID()}`;
+    const lossRes = await processWager.execute({
+      idempotencyKey: `provider-a:${lossExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: lossExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-101",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Loss,
+      money: { amount: "0.00", currency: "BRL" },
+      correlationId: "corr-loss",
+      channel: "http",
+    });
+    expect(lossRes.status).toBe(WagerTransactionStatus.Processed);
+    const afterLoss = await getWallet.execute(wallet.id);
+    expect(afterLoss.version).toBe(beforeLoss.version);
+
+    // 6. Single reversal enforcement: REFUND on BET succeeds once; ROLLBACK on same BET is REJECTED(DUPLICATE_REVERSAL)
+    const refExtId = `ref-${randomUUID()}`;
+    const refRes = await processWager.execute({
+      idempotencyKey: `provider-a:${refExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: refExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-100",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Refund,
+      money: { amount: "25.00", currency: "BRL" },
+      referenceExternalTransactionId: betExtId,
+      correlationId: "corr-ref",
+      channel: "http",
+    });
+    expect(refRes.status).toBe(WagerTransactionStatus.Processed);
+    expect(refRes.balance).toEqual({ amount: "1100.00", currency: "BRL" });
+
+    const dupRbExtId = `rb-dup-${randomUUID()}`;
+    const dupRbRes = await processWager.execute({
+      idempotencyKey: `provider-a:${dupRbExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: dupRbExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-100",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Rollback,
+      money: { amount: "25.00", currency: "BRL" },
+      referenceExternalTransactionId: betExtId,
+      correlationId: "corr-rb-dup",
+      channel: "http",
+    });
+    expect(dupRbRes.status).toBe(WagerTransactionStatus.Rejected);
+    expect(dupRbRes.failureCode).toBe(FailureCode.DuplicateReversal);
+
+    // 7. Reversal insufficient funds uses distinct FailureCode (§7.9)
+    // Drain 1050.00 via BET -> remaining 50.00 -> attempt ROLLBACK of WIN 100.00 -> REVERSAL_INSUFFICIENT_FUNDS!
+    const drainExtId = `drain-${randomUUID()}`;
+    await processWager.execute({
+      idempotencyKey: `provider-a:${drainExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: drainExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-102",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Bet,
+      money: { amount: "1050.00", currency: "BRL" },
+      correlationId: "corr-drain",
+      channel: "http",
+    });
+
+    const rbWinExtId = `rb-win-${randomUUID()}`;
+    const rbWinRes = await processWager.execute({
+      idempotencyKey: `provider-a:${rbWinExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: rbWinExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-100",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Rollback,
+      money: { amount: "100.00", currency: "BRL" },
+      referenceExternalTransactionId: winExtId,
+      correlationId: "corr-rb-win",
+      channel: "http",
+    });
+    expect(rbWinRes.status).toBe(WagerTransactionStatus.Rejected);
+    expect(rbWinRes.failureCode).toBe(FailureCode.ReversalInsufficientFunds);
+
+    // 8. Provider isolation (Anti-IDOR)
+    await expect(
+      processWager.execute({
+        idempotencyKey: `provider-a:spoof-${randomUUID()}`,
+        providerId: "provider-a",
+        externalTransactionId: `spoof-${randomUUID()}`,
+        playerId,
+        walletId: wallet.id,
+        roundId: "r-spoof",
+        gameId: "fortune-chimp",
+        kind: WagerTransactionKind.Bet,
+        money: { amount: "1.00", currency: "BRL" },
+        callerProviderId: "provider-b",
+        correlationId: "corr-spoof",
+        channel: "http",
+      }),
+    ).rejects.toBeInstanceOf(ProviderAccessDeniedError);
+
+    await expect(
+      getTx.getById(betRes.transactionId, {
+        subject: "provider:provider-b",
+        role: "provider",
+        providerId: "provider-b",
+        scopes: new Set(["wagering:read"]),
+      }),
+    ).rejects.toBeInstanceOf(ResourceNotFoundError);
+
+    // 9. Reconcile wallet -> 100% consistent
+    const ledgerPage = await listLedger.execute({ walletId: wallet.id, limit: 20 });
+    expect(ledgerPage.items.length).toBe(5); // OPENING + BET 25 + WIN 100 + REFUND 25 + BET 1050
+
+    const reconciliation = await reconcileWallet.execute(wallet.id);
+    expect(reconciliation.consistent).toBe(true);
+    expect(reconciliation.storedBalance).toEqual({ amount: "50.00", currency: "BRL" });
+    expect(reconciliation.calculatedBalance).toEqual({ amount: "50.00", currency: "BRL" });
+    expect(reconciliation.difference).toEqual({ amount: "0.00", currency: "BRL" });
+    expect(reconciliation.checkedEntries).toBe(5);
+  });
+
+  it("resolves out-of-order PENDING_REFERENCE reversals when parent BET arrives and expires orphan references (§7.1)", async () => {
+    const playerId = `player-ooo-${randomUUID()}`;
+    const wallet = await openWallet.execute({
+      playerId,
+      initialBalance: { amount: "100.00", currency: "BRL" },
+      correlationId: "corr-ooo-open",
+    });
+
+    const lateBetExtId = `late-bet-${randomUUID()}`;
+    const earlyRollbackExtId = `early-rb-${randomUUID()}`;
+
+    // 1. ROLLBACK arrives BEFORE the BET -> PENDING_REFERENCE, balance untouched (100.00)
+    const pendingRes = await processWager.execute({
+      idempotencyKey: `provider-a:${earlyRollbackExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: earlyRollbackExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-ooo",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Rollback,
+      money: { amount: "40.00", currency: "BRL" },
+      referenceExternalTransactionId: lateBetExtId,
+      correlationId: "corr-early-rb",
+      channel: "sqs",
+      inboxEnvelope: {
+        consumerName: "wagering-sqs-consumer",
+        messageId: `msg-rb-${randomUUID()}`,
+      },
+    });
+
+    expect(pendingRes.status).toBe(WagerTransactionStatus.PendingReference);
+    expect(pendingRes.balance).toEqual({ amount: "100.00", currency: "BRL" });
+
+    // 2. Referenced BET arrives -> debits 40.00 (balance -> 60.00) and nudges dependent ROLLBACK
+    const betRes = await processWager.execute({
+      idempotencyKey: `provider-a:${lateBetExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: lateBetExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-ooo",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Bet,
+      money: { amount: "40.00", currency: "BRL" },
+      correlationId: "corr-late-bet",
+      channel: "sqs",
+      inboxEnvelope: {
+        consumerName: "wagering-sqs-consumer",
+        messageId: `msg-bet-${randomUUID()}`,
+      },
+    });
+    expect(betRes.status).toBe(WagerTransactionStatus.Processed);
+    expect(betRes.balance).toEqual({ amount: "60.00", currency: "BRL" });
+
+    // 3. Pending reference worker runs -> resolves ROLLBACK -> credits 40.00 back to 100.00!
+    const workerRun = await resolvePending.executeBatch({
+      batchSize: 20,
+      leaseSeconds: 30,
+      maxAttempts: 5,
+      ttlSeconds: 1800,
+    });
+    expect(workerRun.resolvedProcessed).toBeGreaterThanOrEqual(1);
+
+    const resolvedRb = await getTx.getById(pendingRes.transactionId);
+    expect(resolvedRb.status).toBe(WagerTransactionStatus.Processed);
+
+    // 4. Orphan REFUND whose reference never arrives -> expires with REFERENCE_NOT_FOUND when maxAttempts=1
+    const orphanExtId = `orphan-ref-${randomUUID()}`;
+    const orphanRes = await processWager.execute({
+      idempotencyKey: `provider-a:${orphanExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: orphanExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-ghost",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Refund,
+      money: { amount: "10.00", currency: "BRL" },
+      referenceExternalTransactionId: `missing-bet-${randomUUID()}`,
+      correlationId: "corr-orphan",
+      channel: "http",
+    });
+    expect(orphanRes.status).toBe(WagerTransactionStatus.PendingReference);
+
+    await resolvePending.executeBatch({
+      batchSize: 20,
+      leaseSeconds: 30,
+      maxAttempts: 1,
+      ttlSeconds: 1800,
+    });
+
+    const expiredOrphan = await getTx.getById(orphanRes.transactionId);
+    expect(expiredOrphan.status).toBe(WagerTransactionStatus.Rejected);
+    expect(expiredOrphan.failureCode).toBe(FailureCode.ReferenceNotFound);
+
+    const rec = await reconcileWallet.execute(wallet.id);
+    expect(rec.consistent).toBe(true);
+    expect(rec.storedBalance).toEqual({ amount: "100.00", currency: "BRL" });
+  });
+
+  it("passes mandatory hot-wallet race (100.00 vs 2x80.00), 50x parallel identical retry and full SystemCheckup (§8 & §13)", async () => {
+    // Scenario §8: 100.00 BRL vs two simultaneous 80.00 BRL bets
+    const racePlayer = `player-race-${randomUUID()}`;
+    const raceWallet = await openWallet.execute({
+      playerId: racePlayer,
+      initialBalance: { amount: "100.00", currency: "BRL" },
+      correlationId: "corr-race-open",
+    });
+
+    const [r1, r2] = await Promise.all([
+      processWager.execute({
+        idempotencyKey: `provider-a:race-1-${randomUUID()}`,
+        providerId: "provider-a",
+        externalTransactionId: `race-1-${randomUUID()}`,
+        playerId: racePlayer,
+        walletId: raceWallet.id,
+        roundId: "round-race",
+        gameId: "fortune-chimp",
+        kind: WagerTransactionKind.Bet,
+        money: { amount: "80.00", currency: "BRL" },
+        correlationId: "corr-r1",
+        channel: "http",
+      }),
+      processWager.execute({
+        idempotencyKey: `provider-a:race-2-${randomUUID()}`,
+        providerId: "provider-a",
+        externalTransactionId: `race-2-${randomUUID()}`,
+        playerId: racePlayer,
+        walletId: raceWallet.id,
+        roundId: "round-race",
+        gameId: "fortune-chimp",
+        kind: WagerTransactionKind.Bet,
+        money: { amount: "80.00", currency: "BRL" },
+        correlationId: "corr-r2",
+        channel: "http",
+      }),
+    ]);
+
+    const statuses = [r1.status, r2.status].sort();
+    expect(statuses).toEqual([
+      WagerTransactionStatus.Processed,
+      WagerTransactionStatus.Rejected,
+    ]);
+
+    const raceRec = await reconcileWallet.execute(raceWallet.id);
+    expect(raceRec.consistent).toBe(true);
+    expect(raceRec.storedBalance).toEqual({ amount: "20.00", currency: "BRL" });
+    expect(raceRec.checkedEntries).toBe(2); // 1 OPENING + 1 DEBIT
+
+    // Scenario §13.1: Same bet sent 50 times in parallel -> strictly 1 debit, 49 replays!
+    const dupPlayer = `player-50x-${randomUUID()}`;
+    const dupWallet = await openWallet.execute({
+      playerId: dupPlayer,
+      initialBalance: { amount: "500.00", currency: "BRL" },
+      correlationId: "corr-50x-open",
+    });
+
+    const sharedExtId = `bet-50x-${randomUUID()}`;
+    const sharedKey = `provider-a:${sharedExtId}`;
+
+    const outcomes = await Promise.all(
+      Array.from({ length: 50 }, (_, idx) =>
+        processWager.execute({
+          idempotencyKey: sharedKey,
+          providerId: "provider-a",
+          externalTransactionId: sharedExtId,
+          playerId: dupPlayer,
+          walletId: dupWallet.id,
+          roundId: "round-50x",
+          gameId: "fortune-chimp",
+          kind: WagerTransactionKind.Bet,
+          money: { amount: "35.00", currency: "BRL" },
+          correlationId: `corr-50x-${idx}`,
+          channel: "http",
+        }),
+      ),
+    );
+
+    const freshExecutions = outcomes.filter((o) => !o.idempotentReplay);
+    const replays = outcomes.filter((o) => o.idempotentReplay);
+    expect(freshExecutions.length).toBe(1);
+    expect(replays.length).toBe(49);
+
+    const dupRec = await reconcileWallet.execute(dupWallet.id);
+    expect(dupRec.consistent).toBe(true);
+    expect(dupRec.storedBalance).toEqual({ amount: "465.00", currency: "BRL" });
+    expect(dupRec.checkedEntries).toBe(2); // 1 OPENING + 1 DEBIT
+
+    // Global SystemCheckup verifies zero divergences across the entire PostgreSQL database!
+    const report = await checkup.runFullCheckup();
+    const parityCheck = report.checks.find((c) => c.name === "WALLET_LEDGER_PARITY");
+    const chainCheck = report.checks.find((c) => c.name === "LEDGER_CHAIN_CONTINUITY");
+    expect(parityCheck?.status).toBe("pass");
+    expect(chainCheck?.status).toBe("pass");
+  });
+});

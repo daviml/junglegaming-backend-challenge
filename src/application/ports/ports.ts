@@ -11,6 +11,11 @@ export interface CursorPage<T> {
   nextCursor: string | null;
 }
 
+export interface PendingReferenceCandidate {
+  transaction: WagerTransaction;
+  retryAttempts: number;
+}
+
 export interface WalletRepositoryPort {
   findById(walletId: string): Promise<Wallet | null>;
   findByIdForUpdate(walletId: string): Promise<Wallet | null>;
@@ -30,6 +35,21 @@ export interface WagerTransactionRepositoryPort {
     idempotencyKey: string,
   ): Promise<WagerTransaction | null>;
   hasProcessedReversalFor(referenceTransactionId: string): Promise<boolean>;
+  nudgePendingDependents(
+    providerId: string,
+    referenceExternalTransactionId: string,
+    now: Date,
+  ): Promise<number>;
+  claimDuePendingReferences(params: {
+    batchSize: number;
+    now: Date;
+    leaseSeconds: number;
+  }): Promise<PendingReferenceCandidate[]>;
+  schedulePendingReferenceRetry(params: {
+    transactionId: string;
+    retryAttempts: number;
+    nextAttemptAt: Date;
+  }): Promise<void>;
   insert(transaction: WagerTransaction): Promise<void>;
   save(transaction: WagerTransaction): Promise<void>;
 }
@@ -91,4 +111,28 @@ export interface ClockPort {
 
 export interface IdGeneratorPort {
   newId(): string;
+}
+
+export interface ObservabilityPort {
+  recordTransaction(params: {
+    kind: string;
+    status: string;
+    channel: "http" | "sqs" | "worker";
+    durationSeconds: number;
+  }): void;
+  recordDuplicate(params: {
+    source: "http_idempotency" | "sqs_inbox" | "sqs_idempotency";
+    outcome: "replay" | "conflict";
+  }): void;
+  recordRetry(params: { component: string; reason: string }): void;
+  recordReconciliationDivergence(details: {
+    walletId: string;
+    storedBalance: string;
+    calculatedBalance: string;
+    difference: string;
+  }): void;
+  setOutboxLagSeconds(lagSeconds: number): void;
+  info(msg: string, bindings?: Record<string, unknown>): void;
+  warn(msg: string, bindings?: Record<string, unknown>): void;
+  error(msg: string, bindings?: Record<string, unknown>): void;
 }

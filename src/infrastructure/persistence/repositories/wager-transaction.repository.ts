@@ -1,5 +1,8 @@
 import type { EntityManager } from "@mikro-orm/postgresql";
-import { WagerTransactionRepositoryPort } from "../../../application/ports/ports";
+import {
+  PendingReferenceCandidate,
+  WagerTransactionRepositoryPort,
+} from "../../../application/ports/ports";
 import {
   FailureCode,
   Money,
@@ -59,6 +62,25 @@ export class PgWagerTransactionRepository implements WagerTransactionRepositoryP
     return row ? this.toDomain(row) : null;
   }
 
+  public async findPendingDependents(
+    providerId: string,
+    referenceExternalTransactionId: string,
+  ): Promise<WagerTransaction[]> {
+    const rows = await this.em.find(
+      WagerTransactionEntitySchema,
+      {
+        providerId,
+        referenceExternalTransactionId,
+        status: WagerTransactionStatus.PendingReference,
+      },
+      {
+        orderBy: { createdAt: "ASC" },
+        refresh: true,
+      },
+    );
+    return rows.map((r) => this.toDomain(r));
+  }
+
   public async hasProcessedReversalFor(referenceTransactionId: string): Promise<boolean> {
     const rows = await this.em.execute<Array<{ exists: boolean }>>(
       `SELECT EXISTS (
@@ -71,6 +93,124 @@ export class PgWagerTransactionRepository implements WagerTransactionRepositoryP
       [referenceTransactionId.toLowerCase()],
     );
     return Boolean(rows[0]?.exists);
+  }
+
+  public async nudgePendingDependents(
+    providerId: string,
+    referenceExternalTransactionId: string,
+    now: Date,
+  ): Promise<number> {
+    const rows = await this.em.execute<Array<{ id: string }>>(
+      `UPDATE wager_transactions
+          SET next_attempt_at = ?
+        WHERE provider_id = ?
+          AND reference_external_transaction_id = ?
+          AND status = 'PENDING_REFERENCE'
+       RETURNING id`,
+      [now, providerId, referenceExternalTransactionId],
+    );
+    return rows.length;
+  }
+
+  public async claimDuePendingReferences(params: {
+    batchSize: number;
+    now: Date;
+    leaseSeconds: number;
+  }): Promise<PendingReferenceCandidate[]> {
+    const leaseUntil = new Date(params.now.getTime() + params.leaseSeconds * 1_000);
+    const rows = await this.em.execute<
+      Array<{
+        id: string;
+        provider_id: string;
+        external_transaction_id: string;
+        idempotency_key: string;
+        payload_hash: string;
+        wallet_id: string;
+        player_id: string;
+        round_id: string;
+        game_id: string;
+        kind: string;
+        status: string;
+        amount: string;
+        currency: string;
+        reference_external_transaction_id: string | null;
+        reference_transaction_id: string | null;
+        failure_code: string | null;
+        observed_balance: string | null;
+        observed_currency: string | null;
+        retry_attempts: number;
+        created_at: Date | string;
+        processed_at: Date | string | null;
+      }>
+    >(
+      `WITH due AS (
+         SELECT id
+           FROM wager_transactions
+          WHERE status = 'PENDING_REFERENCE'
+            AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+            AND (lease_until IS NULL OR lease_until <= ?)
+          ORDER BY next_attempt_at ASC NULLS FIRST, created_at ASC
+          LIMIT ?
+          FOR UPDATE SKIP LOCKED
+       )
+       UPDATE wager_transactions target
+          SET lease_until = ?
+         FROM due
+        WHERE target.id = due.id
+       RETURNING target.id, target.provider_id, target.external_transaction_id,
+                 target.idempotency_key, target.payload_hash, target.wallet_id,
+                 target.player_id, target.round_id, target.game_id, target.kind,
+                 target.status, target.amount, target.currency,
+                 target.reference_external_transaction_id, target.reference_transaction_id,
+                 target.failure_code, target.observed_balance, target.observed_currency,
+                 target.retry_attempts, target.created_at, target.processed_at`,
+      [params.now, params.now, params.batchSize, leaseUntil],
+    );
+
+    return rows.map((r) => ({
+      retryAttempts: r.retry_attempts,
+      transaction: WagerTransaction.rehydrate({
+        id: r.id,
+        providerId: r.provider_id,
+        externalTransactionId: r.external_transaction_id,
+        idempotencyKey: r.idempotency_key,
+        payloadHash: r.payload_hash,
+        walletId: r.wallet_id,
+        playerId: r.player_id,
+        roundId: r.round_id,
+        gameId: r.game_id,
+        kind: r.kind as WagerTransactionKind,
+        money: Money.rehydrate({ amount: String(r.amount), currency: r.currency }),
+        referenceExternalTransactionId: r.reference_external_transaction_id ?? undefined,
+        createdAt: new Date(r.created_at),
+        status: r.status as WagerTransactionStatus,
+        referenceTransactionId: r.reference_transaction_id ?? undefined,
+        failureCode: (r.failure_code as FailureCode | null | undefined) ?? undefined,
+        observedBalance:
+          r.observed_balance && r.observed_currency
+            ? Money.rehydrate({
+                amount: String(r.observed_balance),
+                currency: r.observed_currency,
+              })
+            : undefined,
+        processedAt: r.processed_at ? new Date(r.processed_at) : undefined,
+      }),
+    }));
+  }
+
+  public async schedulePendingReferenceRetry(params: {
+    transactionId: string;
+    retryAttempts: number;
+    nextAttemptAt: Date;
+  }): Promise<void> {
+    await this.em.execute(
+      `UPDATE wager_transactions
+          SET retry_attempts = ?,
+              next_attempt_at = ?,
+              lease_until = NULL
+        WHERE id = ? AND status = 'PENDING_REFERENCE'`,
+      [params.retryAttempts, params.nextAttemptAt, params.transactionId.toLowerCase()],
+    );
   }
 
   public async insert(tx: WagerTransaction): Promise<void> {

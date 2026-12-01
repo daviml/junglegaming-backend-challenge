@@ -1,8 +1,20 @@
 import { MiddlewareConsumer, Module, NestModule } from "@nestjs/common";
 import { APP_FILTER, APP_GUARD } from "@nestjs/core";
+import { OpenWalletUseCase } from "./application/use-cases/open-wallet.use-case";
+import { ProcessWagerTransactionUseCase } from "./application/use-cases/process-wager-transaction.use-case";
+import {
+  GetWagerTransactionUseCase,
+  GetWalletUseCase,
+  ListWalletLedgerUseCase,
+} from "./application/use-cases/queries.use-case";
+import { ReconcileWalletUseCase } from "./application/use-cases/reconcile-wallet.use-case";
+import { ResolvePendingReferencesUseCase } from "./application/use-cases/resolve-pending-references.use-case";
+import { APPLICATION_USE_CASE_PROVIDERS } from "./infrastructure/application.providers";
 import { ProviderIdentityAdapter } from "./infrastructure/auth/provider-identity.adapter";
+import { SystemCheckupService } from "./infrastructure/diagnostics/system-checkup.service";
 import { SqsService } from "./infrastructure/messaging/sqs.service";
 import { MetricsService } from "./infrastructure/observability/metrics.service";
+import { ObservabilityAdapter } from "./infrastructure/observability/observability.adapter";
 import { StructuredLogger } from "./infrastructure/observability/structured-logger.service";
 import { DatabaseService } from "./infrastructure/persistence/database.service";
 import { MikroOrmUnitOfWork } from "./infrastructure/persistence/unit-of-work";
@@ -16,10 +28,13 @@ import { CorrelationMiddleware } from "./presentation/http/middleware/correlatio
   providers: [
     StructuredLogger,
     MetricsService,
+    ObservabilityAdapter,
     DatabaseService,
     MikroOrmUnitOfWork,
     SqsService,
     ProviderIdentityAdapter,
+    SystemCheckupService,
+    ...APPLICATION_USE_CASE_PROVIDERS,
     {
       provide: APP_GUARD,
       useClass: AuthGuard,
@@ -32,10 +47,19 @@ import { CorrelationMiddleware } from "./presentation/http/middleware/correlatio
   exports: [
     StructuredLogger,
     MetricsService,
+    ObservabilityAdapter,
     DatabaseService,
     MikroOrmUnitOfWork,
     SqsService,
     ProviderIdentityAdapter,
+    SystemCheckupService,
+    OpenWalletUseCase,
+    GetWalletUseCase,
+    ListWalletLedgerUseCase,
+    GetWagerTransactionUseCase,
+    ProcessWagerTransactionUseCase,
+    ResolvePendingReferencesUseCase,
+    ReconcileWalletUseCase,
   ],
 })
 export class AppModule implements NestModule {
