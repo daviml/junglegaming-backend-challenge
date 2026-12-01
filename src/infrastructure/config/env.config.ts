@@ -33,6 +33,7 @@ const EnvSchema = z.object({
   PENDING_REF_POLL_INTERVAL_MS: z.coerce.number().int().min(100).default(1000),
   PENDING_REF_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(10),
   PENDING_REF_TTL_SECONDS: z.coerce.number().int().min(10).default(1800),
+  WORKERS_AUTO_START: z.enum(["true", "false"]).optional(),
 
   AUTH_MODE: z.enum(["jwks", "noop"]).default("noop"),
   AUTH_JWKS_URI: z.string().url().optional(),
@@ -43,6 +44,7 @@ const EnvSchema = z.object({
 export type AppEnv = z.infer<typeof EnvSchema> & {
   rolesSet: ReadonlySet<string>;
   supportedCurrenciesSet: ReadonlySet<string>;
+  workersAutoStart: boolean;
 };
 
 let cachedEnv: AppEnv | undefined;
@@ -78,10 +80,16 @@ export function loadAppEnv(raw: NodeJS.ProcessEnv = process.env): AppEnv {
     }
   }
 
+  const workersAutoStart =
+    parsed.WORKERS_AUTO_START !== undefined
+      ? parsed.WORKERS_AUTO_START === "true"
+      : parsed.NODE_ENV !== "test";
+
   const env: AppEnv = {
     ...parsed,
     rolesSet,
     supportedCurrenciesSet: new Set(currencies),
+    workersAutoStart,
   };
 
   if (raw === process.env) {

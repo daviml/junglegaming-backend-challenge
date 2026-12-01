@@ -6,6 +6,7 @@ import { StructuredLogger } from "../src/infrastructure/observability/structured
 
 async function main(): Promise<void> {
   process.env.LOG_LEVEL = process.env.LOG_LEVEL ?? "warn";
+  process.env.WORKERS_AUTO_START = "false";
   const app = await NestFactory.createApplicationContext(AppModule, {
     logger: new StructuredLogger(),
   });

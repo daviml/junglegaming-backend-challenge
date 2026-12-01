@@ -12,7 +12,10 @@ import { ResolvePendingReferencesUseCase } from "./application/use-cases/resolve
 import { APPLICATION_USE_CASE_PROVIDERS } from "./infrastructure/application.providers";
 import { ProviderIdentityAdapter } from "./infrastructure/auth/provider-identity.adapter";
 import { SystemCheckupService } from "./infrastructure/diagnostics/system-checkup.service";
+import { OutboxPublisherWorker } from "./infrastructure/messaging/outbox-publisher.worker";
+import { PendingReferenceWorker } from "./infrastructure/messaging/pending-reference.worker";
 import { SqsService } from "./infrastructure/messaging/sqs.service";
+import { WagerSqsConsumerWorker } from "./infrastructure/messaging/wager-sqs-consumer.worker";
 import { MetricsService } from "./infrastructure/observability/metrics.service";
 import { ObservabilityAdapter } from "./infrastructure/observability/observability.adapter";
 import { StructuredLogger } from "./infrastructure/observability/structured-logger.service";
@@ -40,6 +43,9 @@ import { CorrelationMiddleware } from "./presentation/http/middleware/correlatio
     DatabaseService,
     MikroOrmUnitOfWork,
     SqsService,
+    WagerSqsConsumerWorker,
+    OutboxPublisherWorker,
+    PendingReferenceWorker,
     ProviderIdentityAdapter,
     SystemCheckupService,
     ...APPLICATION_USE_CASE_PROVIDERS,
@@ -59,6 +65,9 @@ import { CorrelationMiddleware } from "./presentation/http/middleware/correlatio
     DatabaseService,
     MikroOrmUnitOfWork,
     SqsService,
+    WagerSqsConsumerWorker,
+    OutboxPublisherWorker,
+    PendingReferenceWorker,
     ProviderIdentityAdapter,
     SystemCheckupService,
     OpenWalletUseCase,
