@@ -1,0 +1,10 @@
+node_modules
+dist
+coverage
+.git
+.env
+*.log
+tests
+docs
+README.md
+ARCHITECTURE.md

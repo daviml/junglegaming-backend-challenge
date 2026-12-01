@@ -1,0 +1,87 @@
+import { z } from "zod";
+
+const EnvSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  INSTANCE_ID: z.string().min(1).default("local-1"),
+  APP_ROLES: z.string().min(1).default("api,consumer,outbox,pending-ref"),
+  LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
+  SUPPORTED_CURRENCIES: z.string().min(3).default("BRL,USD,EUR"),
+
+  DATABASE_URL: z
+    .string()
+    .min(1)
+    .default("postgresql://wagering:wagering_secret@localhost:5432/wagering_db"),
+  DB_POOL_MIN: z.coerce.number().int().min(0).default(2),
+  DB_POOL_MAX: z.coerce.number().int().min(1).default(20),
+  DB_LOCK_TIMEOUT_MS: z.coerce.number().int().min(100).default(2000),
+  DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(200).default(5000),
+
+  AWS_REGION: z.string().min(1).default("us-east-1"),
+  AWS_ACCESS_KEY_ID: z.string().min(1).default("test"),
+  AWS_SECRET_ACCESS_KEY: z.string().min(1).default("test"),
+  SQS_ENDPOINT: z.string().url().default("http://localhost:4566"),
+  SQS_COMMANDS_QUEUE_NAME: z.string().min(1).default("wager-transactions.fifo"),
+  SQS_COMMANDS_DLQ_NAME: z.string().min(1).default("wager-transactions-dlq.fifo"),
+  SQS_EVENTS_QUEUE_NAME: z.string().min(1).default("wagering-events.fifo"),
+  SQS_CONSUMER_NAME: z.string().min(1).default("wagering-sqs-consumer"),
+  SQS_MAX_RECEIVE_COUNT: z.coerce.number().int().min(1).default(5),
+
+  OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(50).default(250),
+  OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(500).default(50),
+  OUTBOX_LEASE_SECONDS: z.coerce.number().int().min(5).default(30),
+  PENDING_REF_POLL_INTERVAL_MS: z.coerce.number().int().min(100).default(1000),
+  PENDING_REF_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(10),
+  PENDING_REF_TTL_SECONDS: z.coerce.number().int().min(10).default(1800),
+
+  AUTH_MODE: z.enum(["jwks", "noop"]).default("noop"),
+  AUTH_JWKS_URI: z.string().url().optional(),
+  AUTH_ISSUER: z.string().min(1).optional(),
+  AUTH_AUDIENCE: z.string().min(1).optional(),
+});
+
+export type AppEnv = z.infer<typeof EnvSchema> & {
+  rolesSet: ReadonlySet<string>;
+  supportedCurrenciesSet: ReadonlySet<string>;
+};
+
+let cachedEnv: AppEnv | undefined;
+
+export function loadAppEnv(raw: NodeJS.ProcessEnv = process.env): AppEnv {
+  if (cachedEnv && raw === process.env) {
+    return cachedEnv;
+  }
+
+  const parsed = EnvSchema.parse(raw);
+
+  if (parsed.AUTH_MODE === "jwks" && (!parsed.AUTH_JWKS_URI || !parsed.AUTH_ISSUER)) {
+    throw new Error("AUTH_MODE=jwks requires AUTH_JWKS_URI and AUTH_ISSUER to be configured");
+  }
+
+  const rolesSet = new Set(
+    parsed.APP_ROLES.split(",")
+      .map((r) => r.trim())
+      .filter(Boolean),
+  );
+
+  const currencies = parsed.SUPPORTED_CURRENCIES.split(",")
+    .map((c) => c.trim().toUpperCase())
+    .filter(Boolean);
+
+  for (const code of currencies) {
+    if (!/^[A-Z]{3}$/.test(code)) {
+      throw new Error(`Invalid ISO-4217 currency in SUPPORTED_CURRENCIES: '${code}'`);
+    }
+  }
+
+  const env: AppEnv = {
+    ...parsed,
+    rolesSet,
+    supportedCurrenciesSet: new Set(currencies),
+  };
+
+  if (raw === process.env) {
+    cachedEnv = env;
+  }
+  return env;
+}

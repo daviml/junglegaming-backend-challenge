@@ -1,0 +1,52 @@
+{
+  "name": "junglegaming-backend-challenge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Distributed Wagering Processor — Jungle Gaming Backend Technical Challenge",
+  "engines": {
+    "bun": ">=1.1.0"
+  },
+  "scripts": {
+    "start": "bun run src/main.ts",
+    "start:dev": "bun --watch run src/main.ts",
+    "build": "bun build src/main.ts --outdir ./dist --target bun",
+    "typecheck": "tsc --noEmit",
+    "check:money": "bun run scripts/check-money.ts",
+    "check": "bun run typecheck && bun run check:money && bun run test:arch && bun run test:unit",
+    "test": "bun test tests/unit tests/architecture",
+    "test:unit": "bun test tests/unit",
+    "test:arch": "bun test tests/architecture",
+    "test:integration": "bun test tests/integration",
+    "test:concurrency": "bun test tests/concurrency",
+    "test:all": "bun test tests/unit tests/architecture tests/integration tests/concurrency",
+    "test:load": "bun run scripts/load-test.ts",
+    "checkup": "bun run scripts/run-checkup.ts",
+    "migration:up": "bun run scripts/migrate.ts up",
+    "migration:down": "bun run scripts/migrate.ts down",
+    "infra:up": "docker compose up -d postgres ministack sqs-init",
+    "infra:down": "docker compose down -v",
+    "stack:up": "docker compose up -d --build",
+    "stack:down": "docker compose down -v"
+  },
+  "dependencies": {
+    "@aws-sdk/client-sqs": "^3.758.0",
+    "@mikro-orm/core": "^6.4.9",
+    "@mikro-orm/migrations": "^6.4.9",
+    "@mikro-orm/postgresql": "^6.4.9",
+    "@nestjs/common": "^11.0.11",
+    "@nestjs/core": "^11.0.11",
+    "@nestjs/platform-express": "^11.0.11",
+    "decimal.js": "^10.5.0",
+    "jose": "^6.0.10",
+    "pino": "^9.6.0",
+    "prom-client": "^15.1.3",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/express": "^5.0.0",
+    "typescript": "^5.8.2"
+  }
+}

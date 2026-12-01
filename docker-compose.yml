@@ -1,0 +1,148 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: jg-wagering-postgres
+    environment:
+      POSTGRES_USER: wagering
+      POSTGRES_PASSWORD: wagering_secret
+      POSTGRES_DB: wagering_db
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wagering -d wagering_db"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+
+  ministack:
+    image: ministackorg/ministack:latest
+    container_name: jg-wagering-ministack
+    ports:
+      - "4566:4566"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 4566 || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  sqs-init:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SQS_ENDPOINT: http://ministack:4566
+      SQS_COMMANDS_QUEUE_NAME: wager-transactions.fifo
+      SQS_COMMANDS_DLQ_NAME: wager-transactions-dlq.fifo
+      SQS_EVENTS_QUEUE_NAME: wagering-events.fifo
+      SQS_MAX_RECEIVE_COUNT: "5"
+    depends_on:
+      ministack:
+        condition: service_healthy
+    command: ["bun", "run", "scripts/init-sqs.ts"]
+    restart: "no"
+
+  migrator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgresql://wagering:wagering_secret@postgres:5432/wagering_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["bun", "run", "scripts/migrate.ts", "up"]
+    restart: "no"
+
+  app-1: &app-template
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      INSTANCE_ID: app-1
+      APP_ROLES: api,consumer,outbox,pending-ref
+      LOG_LEVEL: info
+      SUPPORTED_CURRENCIES: BRL,USD,EUR
+      DATABASE_URL: postgresql://wagering:wagering_secret@postgres:5432/wagering_db
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SQS_ENDPOINT: http://ministack:4566
+      SQS_COMMANDS_QUEUE_NAME: wager-transactions.fifo
+      SQS_COMMANDS_DLQ_NAME: wager-transactions-dlq.fifo
+      SQS_EVENTS_QUEUE_NAME: wagering-events.fifo
+      AUTH_MODE: noop
+    depends_on:
+      postgres:
+        condition: service_healthy
+      sqs-init:
+        condition: service_completed_successfully
+      migrator:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app-2:
+    <<: *app-template
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      INSTANCE_ID: app-2
+      APP_ROLES: api,consumer,outbox,pending-ref
+      LOG_LEVEL: info
+      SUPPORTED_CURRENCIES: BRL,USD,EUR
+      DATABASE_URL: postgresql://wagering:wagering_secret@postgres:5432/wagering_db
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SQS_ENDPOINT: http://ministack:4566
+      SQS_COMMANDS_QUEUE_NAME: wager-transactions.fifo
+      SQS_COMMANDS_DLQ_NAME: wager-transactions-dlq.fifo
+      SQS_EVENTS_QUEUE_NAME: wagering-events.fifo
+      AUTH_MODE: noop
+
+  app-3:
+    <<: *app-template
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      INSTANCE_ID: app-3
+      APP_ROLES: api,consumer,outbox,pending-ref
+      LOG_LEVEL: info
+      SUPPORTED_CURRENCIES: BRL,USD,EUR
+      DATABASE_URL: postgresql://wagering:wagering_secret@postgres:5432/wagering_db
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SQS_ENDPOINT: http://ministack:4566
+      SQS_COMMANDS_QUEUE_NAME: wager-transactions.fifo
+      SQS_COMMANDS_DLQ_NAME: wager-transactions-dlq.fifo
+      SQS_EVENTS_QUEUE_NAME: wagering-events.fifo
+      AUTH_MODE: noop
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: jg-wagering-lb
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      app-1:
+        condition: service_healthy
+      app-2:
+        condition: service_healthy
+      app-3:
+        condition: service_healthy
+
+volumes:
+  pg_data:
