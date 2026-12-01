@@ -26,11 +26,13 @@ const EnvSchema = z.object({
   SQS_EVENTS_QUEUE_NAME: z.string().min(1).default("wagering-events.fifo"),
   SQS_CONSUMER_NAME: z.string().min(1).default("wagering-sqs-consumer"),
   SQS_MAX_RECEIVE_COUNT: z.coerce.number().int().min(1).default(5),
+  SQS_VISIBILITY_TIMEOUT_SECONDS: z.coerce.number().int().min(1).max(43200).default(30),
 
   OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(50).default(250),
   OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(500).default(50),
   OUTBOX_LEASE_SECONDS: z.coerce.number().int().min(5).default(30),
   PENDING_REF_POLL_INTERVAL_MS: z.coerce.number().int().min(100).default(1000),
+  PENDING_REF_LEASE_SECONDS: z.coerce.number().int().min(2).default(15),
   PENDING_REF_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(10),
   PENDING_REF_TTL_SECONDS: z.coerce.number().int().min(10).default(1800),
   WORKERS_AUTO_START: z.enum(["true", "false"]).optional(),

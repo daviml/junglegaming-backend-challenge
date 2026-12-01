@@ -55,7 +55,7 @@ export class PendingReferenceWorker
     const env = loadAppEnv();
     return this.resolvePending.executeBatch({
       batchSize: 50,
-      leaseSeconds: 30,
+      leaseSeconds: env.PENDING_REF_LEASE_SECONDS,
       maxAttempts: env.PENDING_REF_MAX_ATTEMPTS,
       ttlSeconds: env.PENDING_REF_TTL_SECONDS,
     });

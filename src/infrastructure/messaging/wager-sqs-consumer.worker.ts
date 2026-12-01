@@ -150,7 +150,7 @@ export class WagerSqsConsumerWorker
         queueUrl: commandsQueueUrl,
         maxMessages: options.maxMessages ?? 10,
         waitTimeSeconds: options.waitTimeSeconds ?? 2,
-        visibilityTimeoutSeconds: 30,
+        visibilityTimeoutSeconds: env.SQS_VISIBILITY_TIMEOUT_SECONDS,
         abortSignal: this.pollAbortController.signal,
       });
     } catch (err: unknown) {
