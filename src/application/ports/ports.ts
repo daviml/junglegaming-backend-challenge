@@ -77,6 +77,7 @@ export interface OutboxRepositoryPort {
     leaseSeconds: number;
   }): Promise<OutboxMessage[]>;
   markPublished(id: string, publishedAt: Date): Promise<void>;
+  markPublishedMany(ids: string[], publishedAt: Date): Promise<void>;
   scheduleRetry(message: OutboxMessage): Promise<void>;
 }
 

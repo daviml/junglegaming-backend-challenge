@@ -6,6 +6,7 @@ O serviço processa operações de rodada (`BET`, `WIN`, `LOSS`, `REFUND` e `ROL
 
 - 📄 **Enunciado original preservado:** [`docs/CHALLENGE.md`](./docs/CHALLENGE.md)
 - 🏛️ **Decisões arquiteturais, ADRs, matriz de falhas e trade-offs:** [`ARCHITECTURE.md`](./ARCHITECTURE.md)
+- 📊 **Relatório experimental de carga e contenção (*Before × After*):** [`docs/LOAD_TEST.md`](./docs/LOAD_TEST.md)
 
 ---
 
@@ -181,12 +182,13 @@ Recalcula o saldo somando todo o *ledger* histórico da carteira e confronta com
 curl -s -X POST http://localhost:8080/wallets/<WALLET_ID>/reconciliation
 ```
 
-### 5.5 Health Checks e Métricas
+### 5.5 Health Checks, Checkup Global de Invariantes e Métricas
 
 ```bash
 curl -s http://localhost:8080/health/live
 curl -s http://localhost:8080/health/ready
-curl -s http://localhost:3000/metrics   # exposto internamente nas instâncias (bloqueado no Nginx público)
+curl -s http://localhost:8080/ops/checkup   # auditoria global: saldo×ledger, cadeia, outbox lag e DLQ
+curl -s http://localhost:3000/metrics       # exposto internamente nas instâncias (bloqueado no Nginx público com 403)
 ```
 
 ---

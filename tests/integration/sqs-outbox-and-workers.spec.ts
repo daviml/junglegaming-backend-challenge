@@ -187,7 +187,7 @@ describe("Phase 5 — AWS SQS FIFO Consumer, Persistent Inbox, Outbox Publisher,
       app.get(StructuredLogger),
     );
 
-    for (let round = 0; round < 10; round++) {
+    for (let round = 0; round < 50; round++) {
       const [resA, resB] = await Promise.all([
         outboxWorker.publishDueBatch(),
         outboxWorkerB.publishDueBatch(),
@@ -199,7 +199,7 @@ describe("Phase 5 — AWS SQS FIFO Consumer, Persistent Inbox, Outbox Publisher,
 
     // Verify published IntegrationEvents arrived on `wagering-events.fifo` for this wallet
     const receivedEvents: Array<{ eventId: string; eventType: string; aggregateId: string }> = [];
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 100; i++) {
       const batch = await sqs.receiveMessages({
         queueUrl: eventsUrl,
         maxMessages: 10,

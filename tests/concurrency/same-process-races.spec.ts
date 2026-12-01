@@ -296,4 +296,52 @@ describe("Concurrency Suite A — Mandatory Parallelism Scenarios #1, #2 & #3 (R
       }),
     );
   });
+
+  it("Adversarial Audit: concurrent cross-wallet Idempotency-Key collision returns 1x 201 and 9x 409 (zero 500s) & handles uppercase/malformed UUIDs", async () => {
+    const wallets = await Promise.all(
+      Array.from({ length: 10 }, () => createWallet("100.00")),
+    );
+
+    const sharedKey = `provider-a:cross-wallet-collision-${randomUUID()}`;
+    const collisionResults = await Promise.all(
+      wallets.map((w, idx) =>
+        postWager(sharedKey, {
+          providerId: "provider-a",
+          externalTransactionId: `cross-ext-${idx}-${randomUUID()}`,
+          playerId: w.playerId,
+          walletId: w.id,
+          roundId: "r-cross",
+          gameId: "fortune-chimp",
+          kind: "BET",
+          money: { amount: "10.00", currency: "BRL" },
+        }),
+      ),
+    );
+
+    const status201 = collisionResults.filter((r) => r.httpStatus === 201);
+    const status409 = collisionResults.filter((r) => r.httpStatus === 409);
+    const status500 = collisionResults.filter((r) => r.httpStatus >= 500);
+
+    expect(status201.length).toBe(1);
+    expect(status409.length).toBe(9);
+    expect(status500.length).toBe(0);
+
+    // Uppercase UUID normalization & malformed UUID safety
+    const targetWallet = wallets[0]!;
+    const upperExt = `upper-${randomUUID()}`;
+    const upperBet = await postWager(`provider-a:${upperExt}`, {
+      providerId: "provider-a",
+      externalTransactionId: upperExt,
+      playerId: targetWallet.playerId,
+      walletId: targetWallet.id.toUpperCase(),
+      roundId: "r-upper",
+      gameId: "fortune-chimp",
+      kind: "BET",
+      money: { amount: "5.00", currency: "BRL" },
+    });
+    expect(upperBet.httpStatus).toBe(201);
+
+    const malformedRes = await fetch(`${baseUrl}/wallets/not-a-valid-uuid`);
+    expect(malformedRes.status).toBe(404);
+  });
 });

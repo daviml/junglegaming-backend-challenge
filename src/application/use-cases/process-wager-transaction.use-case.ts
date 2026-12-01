@@ -360,6 +360,22 @@ export async function applyWagerRulesUnderWalletLock(params: {
   return { ledgerEntry, events };
 }
 
+function isPgUniqueViolation(err: unknown): boolean {
+  if (typeof err === "object" && err !== null) {
+    if ("code" in err && (err as { code?: unknown }).code === "23505") {
+      return true;
+    }
+    if (
+      "cause" in err &&
+      typeof (err as { cause?: unknown }).cause === "object" &&
+      (err as { cause: { code?: unknown } | null }).cause?.code === "23505"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Use Case único compartilhado entre HTTP (`POST /wagering/transactions`) e SQS (`wager-transactions.fifo`).
  * Executa Inbox + Lock pessimista por Wallet + Idempotência + Regras + Ledger + Outbox em 1 transação SQL.
@@ -418,7 +434,9 @@ export class ProcessWagerTransactionUseCase {
 
     const now = this.clock.now();
 
-    const result = await this.unitOfWork.runInTransaction(async (ctx) => {
+    let result: ProcessWagerTransactionOutput;
+    try {
+      result = await this.unitOfWork.runInTransaction(async (ctx) => {
       // 1. Optional SQS persistent Inbox deduplication
       if (input.inboxEnvelope) {
         const inboxMsg = InboxMessage.receive({
@@ -596,6 +614,50 @@ export class ProcessWagerTransactionUseCase {
         idempotentReplay: false,
       };
     });
+    } catch (err: unknown) {
+      // Defense against cross-wallet simultaneous Idempotency-Key / externalTransactionId races (SQLSTATE 23505)
+      if (isPgUniqueViolation(err)) {
+        const dupSource =
+          input.channel === "sqs" ? "sqs_idempotency" : "http_idempotency";
+
+        const recovered = await this.unitOfWork.runInTransaction(async (ctx) => {
+          const winner =
+            (await ctx.transactions.findByProviderAndIdempotencyKey(
+              input.providerId,
+              idempotencyKey,
+            )) ??
+            (await ctx.transactions.findByProviderAndExternalId(
+              input.providerId,
+              input.externalTransactionId,
+            ));
+
+          if (
+            winner &&
+            winner.idempotencyKey === idempotencyKey &&
+            winner.matchesPayload(payloadHash)
+          ) {
+            this.observability.recordDuplicate({ source: dupSource, outcome: "replay" });
+            const w = await ctx.wallets.findById(winner.walletId);
+            return {
+              transactionId: winner.id,
+              status: winner.status,
+              balance: (winner.observedBalance ?? w?.balance ?? Money.zero(money.currency)).toJSON(),
+              ...(winner.failureCode ? { failureCode: winner.failureCode } : {}),
+              idempotentReplay: true,
+            };
+          }
+
+          this.observability.recordDuplicate({ source: dupSource, outcome: "conflict" });
+          throw new ConflictError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency-Key '${idempotencyKey}' or externalTransactionId '${input.externalTransactionId}' conflicted under concurrent submission`,
+          );
+        });
+        result = recovered;
+      } else {
+        throw err;
+      }
+    }
 
     const elapsedSeconds = (performance.now() - startedAt) / 1_000;
     this.observability.recordTransaction({

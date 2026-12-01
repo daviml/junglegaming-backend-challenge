@@ -1,7 +1,7 @@
 import {
+  BeforeApplicationShutdown,
   Injectable,
   OnApplicationBootstrap,
-  OnApplicationShutdown,
 } from "@nestjs/common";
 import { ResolvePendingReferencesUseCase } from "../../application/use-cases/resolve-pending-references.use-case";
 import { loadAppEnv } from "../config/env.config";
@@ -12,7 +12,7 @@ import { StructuredLogger } from "../observability/structured-logger.service";
  */
 @Injectable()
 export class PendingReferenceWorker
-  implements OnApplicationBootstrap, OnApplicationShutdown
+  implements OnApplicationBootstrap, BeforeApplicationShutdown
 {
   private stopping = false;
   private loopPromise?: Promise<void>;
@@ -38,7 +38,7 @@ export class PendingReferenceWorker
     this.logger.info("Pending reference scheduled worker started");
   }
 
-  public async onApplicationShutdown(signal?: string): Promise<void> {
+  public async beforeApplicationShutdown(signal?: string): Promise<void> {
     await this.stop(signal);
   }
 

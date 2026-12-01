@@ -313,8 +313,17 @@ describe("Phase 2 — PostgreSQL Schema Constraints, Deferred Triggers & UnitOfW
 
     const forThisWallet1 = claimed1.filter((m) => m.aggregateId === walletId);
     const forThisWallet2 = claimed2.filter((m) => m.aggregateId === walletId);
-    expect(forThisWallet1.length).toBe(1); // strictly 1 head-of-line message per wallet per claim!
-    expect(forThisWallet2.length).toBe(0);
+    expect(forThisWallet1.length).toBe(2); // lane-aware batch claims both ordered events of walletId!
+    expect(forThisWallet2.length).toBe(0); // second worker skips locked wallet lane cleanly!
+
+    // Clean up test lease so subsequent suites see 0 leased outbox rows
+    await em1.transactional(async (txClean) => {
+      const repoClean = new PgOutboxRepository(txClean);
+      await repoClean.markPublishedMany(
+        claimed1.map((m) => m.id),
+        new Date(),
+      );
+    });
   });
 
   it("enforces all database-level constraints and deferred/append-only triggers against raw SQL violations (§5.9)", async () => {

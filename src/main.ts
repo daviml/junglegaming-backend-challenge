@@ -20,6 +20,13 @@ async function bootstrap(): Promise<void> {
 
   if (env.rolesSet.has("api")) {
     await app.listen(env.PORT, "0.0.0.0");
+    const httpServer = app.getHttpServer() as { closeIdleConnections?: () => void };
+    const releaseIdleOnSignal = () => {
+      httpServer.closeIdleConnections?.();
+    };
+    process.once("SIGTERM", releaseIdleOnSignal);
+    process.once("SIGINT", releaseIdleOnSignal);
+
     logger.info("Wagering Processor HTTP server listening", {
       port: env.PORT,
       roles: Array.from(env.rolesSet),

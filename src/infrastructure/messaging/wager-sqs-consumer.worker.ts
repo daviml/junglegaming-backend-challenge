@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import type { Message } from "@aws-sdk/client-sqs";
 import {
+  BeforeApplicationShutdown,
   Injectable,
   OnApplicationBootstrap,
-  OnApplicationShutdown,
 } from "@nestjs/common";
 import { z, ZodError } from "zod";
 import {
@@ -92,7 +92,7 @@ function isPermanentError(err: unknown): { permanent: boolean; reason: string } 
  */
 @Injectable()
 export class WagerSqsConsumerWorker
-  implements OnApplicationBootstrap, OnApplicationShutdown
+  implements OnApplicationBootstrap, BeforeApplicationShutdown
 {
   private stopping = false;
   private loopPromise?: Promise<void>;
@@ -121,7 +121,7 @@ export class WagerSqsConsumerWorker
     this.logger.info("SQS wagering consumer worker started");
   }
 
-  public async onApplicationShutdown(signal?: string): Promise<void> {
+  public async beforeApplicationShutdown(signal?: string): Promise<void> {
     await this.stop(signal);
   }
 

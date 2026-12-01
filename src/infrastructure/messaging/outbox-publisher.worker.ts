@@ -1,8 +1,9 @@
 import {
+  BeforeApplicationShutdown,
   Injectable,
   OnApplicationBootstrap,
-  OnApplicationShutdown,
 } from "@nestjs/common";
+import { OutboxMessage } from "../../domain";
 import { loadAppEnv } from "../config/env.config";
 import { MetricsService } from "../observability/metrics.service";
 import { StructuredLogger } from "../observability/structured-logger.service";
@@ -16,15 +17,14 @@ export interface OutboxPublishHooks {
 
 /**
  * Worker concorrente do Transactional Outbox (§11):
- * - Faz claim seguro de lotes com `FOR UPDATE SKIP LOCKED` + lease e head-of-line por carteira;
- * - Publica eventos em `wagering-events.fifo` usando `MessageGroupId = aggregateId` (`walletId`)
- *   e `MessageDeduplicationId = eventId`;
- * - Sobrevive a quedas entre `SendMessage` e `markPublished` (outra instância reassume após o lease);
+ * - Faz claim seguro de lotes ordenados por `seq` (`FOR UPDATE SKIP LOCKED` + lease por carteira);
+ * - Publica carteiras distintas em paralelo enquanto preserva ordem estrita dentro da mesma carteira;
+ * - Marca todo o lote publicado em um único `UPDATE ... WHERE id IN (...)`;
  * - Atualiza continuamente a métrica `wagering_outbox_lag_seconds`.
  */
 @Injectable()
 export class OutboxPublisherWorker
-  implements OnApplicationBootstrap, OnApplicationShutdown
+  implements OnApplicationBootstrap, BeforeApplicationShutdown
 {
   private stopping = false;
   private loopPromise?: Promise<void>;
@@ -52,7 +52,7 @@ export class OutboxPublisherWorker
     this.logger.info("Transactional Outbox publisher worker started");
   }
 
-  public async onApplicationShutdown(signal?: string): Promise<void> {
+  public async beforeApplicationShutdown(signal?: string): Promise<void> {
     await this.stop(signal);
   }
 
@@ -86,66 +86,91 @@ export class OutboxPublisherWorker
         });
       });
 
-    let published = 0;
-    let retried = 0;
+    if (claimedMessages.length === 0) {
+      await this.refreshOutboxLagMetric();
+      return { claimed: 0, published: 0, retried: 0 };
+    }
 
+    // Group by walletId (`aggregateId`): parallel across wallets, strictly sequential per wallet!
+    const lanes = new Map<string, OutboxMessage[]>();
     for (const msg of claimedMessages) {
-      try {
-        await this.sqs.sendFifoMessage({
-          queueUrl: eventsQueueUrl,
-          messageGroupId: msg.aggregateId,
-          messageDeduplicationId: msg.id,
-          body: JSON.stringify(msg.payload),
-          attributes: {
-            eventType: msg.eventType,
-            eventId: msg.id,
-          },
-        });
-
-        if (hooks?.afterPublishBeforeMark) {
-          await hooks.afterPublishBeforeMark(msg.id);
-        }
-
-        await this.database
-          .getOrm()
-          .em.fork()
-          .transactional(async (txEm) => {
-            const repo = new PgOutboxRepository(txEm);
-            await repo.markPublished(msg.id, new Date());
-          });
-
-        published += 1;
-      } catch (err: unknown) {
-        msg.scheduleRetry(new Date());
-        await this.database
-          .getOrm()
-          .em.fork()
-          .transactional(async (txEm) => {
-            const repo = new PgOutboxRepository(txEm);
-            await repo.scheduleRetry(msg);
-          });
-
-        this.metrics.retriesTotal.inc({
-          component: "outbox_publisher",
-          reason: "publish_failed",
-        });
-
-        this.logger.warn("Failed to publish Outbox message; scheduled exponential backoff retry", {
-          eventId: msg.id,
-          eventType: msg.eventType,
-          attempts: msg.attempts,
-          error: err instanceof Error ? err.message : String(err),
-        });
-        retried += 1;
+      const lane = lanes.get(msg.aggregateId);
+      if (lane) {
+        lane.push(msg);
+      } else {
+        lanes.set(msg.aggregateId, [msg]);
       }
+    }
+
+    const publishedIds: string[] = [];
+    const failedMessages: OutboxMessage[] = [];
+
+    await Promise.all(
+      Array.from(lanes.values()).map(async (walletLane) => {
+        for (const msg of walletLane) {
+          try {
+            await this.sqs.sendFifoMessage({
+              queueUrl: eventsQueueUrl,
+              messageGroupId: msg.aggregateId,
+              messageDeduplicationId: msg.id,
+              body: JSON.stringify(msg.payload),
+              attributes: {
+                eventType: msg.eventType,
+                eventId: msg.id,
+              },
+            });
+
+            if (hooks?.afterPublishBeforeMark) {
+              await hooks.afterPublishBeforeMark(msg.id);
+            }
+
+            publishedIds.push(msg.id);
+          } catch (err: unknown) {
+            msg.scheduleRetry(new Date());
+            failedMessages.push(msg);
+
+            this.metrics.retriesTotal.inc({
+              component: "outbox_publisher",
+              reason: "publish_failed",
+            });
+
+            this.logger.warn(
+              "Failed to publish Outbox message; halting wallet lane to preserve FIFO order",
+              {
+                eventId: msg.id,
+                eventType: msg.eventType,
+                attempts: msg.attempts,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            );
+            // Stop publishing subsequent events for this wallet so order is never violated!
+            break;
+          }
+        }
+      }),
+    );
+
+    if (publishedIds.length > 0 || failedMessages.length > 0) {
+      await this.database
+        .getOrm()
+        .em.fork()
+        .transactional(async (txEm) => {
+          const repo = new PgOutboxRepository(txEm);
+          if (publishedIds.length > 0) {
+            await repo.markPublishedMany(publishedIds, new Date());
+          }
+          for (const failed of failedMessages) {
+            await repo.scheduleRetry(failed);
+          }
+        });
     }
 
     await this.refreshOutboxLagMetric();
 
     return {
       claimed: claimedMessages.length,
-      published,
-      retried,
+      published: publishedIds.length,
+      retried: failedMessages.length,
     };
   }
 
