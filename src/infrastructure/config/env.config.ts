@@ -47,6 +47,10 @@ export type AppEnv = z.infer<typeof EnvSchema> & {
 
 let cachedEnv: AppEnv | undefined;
 
+export function resetAppEnvCache(): void {
+  cachedEnv = undefined;
+}
+
 export function loadAppEnv(raw: NodeJS.ProcessEnv = process.env): AppEnv {
   if (cachedEnv && raw === process.env) {
     return cachedEnv;

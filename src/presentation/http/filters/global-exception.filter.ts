@@ -8,12 +8,29 @@ import {
 import type { Response } from "express";
 import { ZodError } from "zod";
 import {
+  ConflictError,
+  ProviderAccessDeniedError,
+  ResourceNotFoundError,
+  UnsupportedCurrencyError,
+} from "../../../application/errors/application.errors";
+import {
   CurrencyMismatchError,
   DomainError,
+  DomainInvariantError,
   InvalidMoneyError,
 } from "../../../domain/shared/domain-error";
 import { CorrelationContext } from "../../../infrastructure/observability/correlation.context";
 import { StructuredLogger } from "../../../infrastructure/observability/structured-logger.service";
+import { TransientDatabaseError } from "../../../infrastructure/persistence/unit-of-work";
+
+const BAD_REQUEST_INVARIANT_CODES = new Set([
+  "INVALID_CURSOR",
+  "MISSING_IDEMPOTENCY_KEY",
+  "INTERNAL_KIND_FORBIDDEN",
+  "MISSING_REFERENCE_TRANSACTION",
+  "NON_POSITIVE_WAGER_AMOUNT",
+  "INVALID_WALLET_IDENTITY",
+]);
 
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
@@ -46,7 +63,50 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       return;
     }
 
-    if (exception instanceof CurrencyMismatchError) {
+    if (exception instanceof ResourceNotFoundError) {
+      res.status(HttpStatus.NOT_FOUND).json({
+        code: exception.code,
+        message: exception.message,
+        ...(correlationId ? { correlationId } : {}),
+      });
+      return;
+    }
+
+    if (exception instanceof ProviderAccessDeniedError) {
+      res.status(HttpStatus.FORBIDDEN).json({
+        code: exception.code,
+        message: exception.message,
+        ...(correlationId ? { correlationId } : {}),
+      });
+      return;
+    }
+
+    if (exception instanceof ConflictError) {
+      res.status(HttpStatus.CONFLICT).json({
+        code: exception.code,
+        message: exception.message,
+        ...(correlationId ? { correlationId } : {}),
+      });
+      return;
+    }
+
+    if (
+      exception instanceof DomainInvariantError &&
+      BAD_REQUEST_INVARIANT_CODES.has(exception.code)
+    ) {
+      res.status(HttpStatus.BAD_REQUEST).json({
+        code: exception.code,
+        message: exception.message,
+        ...(correlationId ? { correlationId } : {}),
+      });
+      return;
+    }
+
+    if (
+      exception instanceof UnsupportedCurrencyError ||
+      exception instanceof CurrencyMismatchError ||
+      exception instanceof DomainError
+    ) {
       res.status(HttpStatus.UNPROCESSABLE_ENTITY).json({
         code: exception.code,
         message: exception.message,
@@ -55,10 +115,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       return;
     }
 
-    if (exception instanceof DomainError) {
-      res.status(HttpStatus.UNPROCESSABLE_ENTITY).json({
-        code: exception.code,
-        message: exception.message,
+    if (exception instanceof TransientDatabaseError) {
+      res.setHeader("Retry-After", "1");
+      res.status(HttpStatus.SERVICE_UNAVAILABLE).json({
+        code: "TRANSIENT_INFRASTRUCTURE_ERROR",
+        message: "Temporary contention or database unavailability; safe to retry with same Idempotency-Key",
         ...(correlationId ? { correlationId } : {}),
       });
       return;

@@ -19,12 +19,20 @@ import { StructuredLogger } from "./infrastructure/observability/structured-logg
 import { DatabaseService } from "./infrastructure/persistence/database.service";
 import { MikroOrmUnitOfWork } from "./infrastructure/persistence/unit-of-work";
 import { HealthController } from "./presentation/http/controllers/health.controller";
+import { OpsController } from "./presentation/http/controllers/ops.controller";
+import { WageringController } from "./presentation/http/controllers/wagering.controller";
+import { WalletsController } from "./presentation/http/controllers/wallets.controller";
 import { GlobalExceptionFilter } from "./presentation/http/filters/global-exception.filter";
 import { AuthGuard } from "./presentation/http/guards/auth.guard";
 import { CorrelationMiddleware } from "./presentation/http/middleware/correlation.middleware";
 
 @Module({
-  controllers: [HealthController],
+  controllers: [
+    HealthController,
+    WalletsController,
+    WageringController,
+    OpsController,
+  ],
   providers: [
     StructuredLogger,
     MetricsService,

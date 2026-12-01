@@ -1,0 +1,431 @@
+import "reflect-metadata";
+import { randomUUID } from "node:crypto";
+import { createServer, Server as HttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { NestFactory } from "@nestjs/core";
+import type { NestExpressApplication } from "@nestjs/platform-express";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { AppModule } from "../../src/app.module";
+import { resetAppEnvCache } from "../../src/infrastructure/config/env.config";
+import { StructuredLogger } from "../../src/infrastructure/observability/structured-logger.service";
+import { DatabaseService } from "../../src/infrastructure/persistence/database.service";
+
+describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR Security (Real Postgres + SQS)", () => {
+  let app: NestExpressApplication;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    process.env.LOG_LEVEL = "silent";
+    process.env.AUTH_MODE = "noop";
+    resetAppEnvCache();
+
+    app = await NestFactory.create<NestExpressApplication>(AppModule, {
+      logger: new StructuredLogger(),
+      bodyParser: true,
+    });
+    app.useBodyParser("json", { limit: "32kb" });
+    app.enableShutdownHooks();
+
+    await app.listen(0, "127.0.0.1");
+    const db = app.get(DatabaseService);
+    await db.getOrm().getMigrator().up();
+    const addr = app.getHttpServer().address() as AddressInfo;
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  afterAll(async () => {
+    if (app) {
+      await app.close();
+    }
+    process.env.AUTH_MODE = "noop";
+    resetAppEnvCache();
+  });
+
+  it("covers full HTTP lifecycle: 201 wallet, 409 conflict, 201 BET, replay header, 400 validation, 422 business reject, 202 pending-ref, ledger cursor & reconciliation", async () => {
+    const playerId = `http-player-${randomUUID()}`;
+
+    // 1. POST /wallets -> 201 Created
+    const openRes = await fetch(`${baseUrl}/wallets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        playerId,
+        initialBalance: { amount: "100.00", currency: "BRL" },
+      }),
+    });
+    expect(openRes.status).toBe(201);
+    const wallet = (await openRes.json()) as {
+      id: string;
+      playerId: string;
+      balance: { amount: string; currency: string };
+      version: number;
+    };
+    expect(wallet.version).toBe(1);
+    expect(wallet.balance).toEqual({ amount: "100.00", currency: "BRL" });
+
+    // 2. Duplicate POST /wallets -> 409 Conflict
+    const dupWalletRes = await fetch(`${baseUrl}/wallets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        playerId,
+        initialBalance: { amount: "10.00", currency: "BRL" },
+      }),
+    });
+    expect(dupWalletRes.status).toBe(409);
+
+    // 3. Reject JSON number in money.amount (Inviolable Rule #1 enforced at HTTP boundary -> 400)
+    const floatRes = await fetch(`${baseUrl}/wagering/transactions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": `provider-a:float-${randomUUID()}`,
+      },
+      body: JSON.stringify({
+        providerId: "provider-a",
+        externalTransactionId: `float-${randomUUID()}`,
+        playerId,
+        walletId: wallet.id,
+        roundId: "r-1",
+        gameId: "fortune-chimp",
+        kind: "BET",
+        money: { amount: 25, currency: "BRL" },
+      }),
+    });
+    expect(floatRes.status).toBe(400);
+
+    // 4. Reject missing Idempotency-Key header -> 400
+    const missingKeyRes = await fetch(`${baseUrl}/wagering/transactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        providerId: "provider-a",
+        externalTransactionId: `nokey-${randomUUID()}`,
+        playerId,
+        walletId: wallet.id,
+        roundId: "r-1",
+        gameId: "fortune-chimp",
+        kind: "BET",
+        money: { amount: "25.00", currency: "BRL" },
+      }),
+    });
+    expect(missingKeyRes.status).toBe(400);
+
+    // 5. Valid BET 25.00 -> 201 Created, Idempotent-Replayed: false
+    const betExtId = `http-bet-${randomUUID()}`;
+    const betIdemKey = `provider-a:${betExtId}`;
+    const betPayload = {
+      providerId: "provider-a",
+      externalTransactionId: betExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-http-1",
+      gameId: "fortune-chimp",
+      kind: "BET",
+      money: { amount: "25.00", currency: "BRL" },
+    };
+
+    const betRes = await fetch(`${baseUrl}/wagering/transactions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": betIdemKey,
+      },
+      body: JSON.stringify(betPayload),
+    });
+    expect(betRes.status).toBe(201);
+    expect(betRes.headers.get("idempotent-replayed")).toBe("false");
+    const betBody = (await betRes.json()) as {
+      transactionId: string;
+      status: string;
+      balance: { amount: string; currency: string };
+      idempotentReplay: boolean;
+    };
+    expect(betBody.status).toBe("PROCESSED");
+    expect(betBody.balance).toEqual({ amount: "75.00", currency: "BRL" });
+    expect(betBody.idempotentReplay).toBe(false);
+
+    // 6. Exact retry -> 201, Idempotent-Replayed: true, idempotentReplay: true
+    const replayRes = await fetch(`${baseUrl}/wagering/transactions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": betIdemKey,
+      },
+      body: JSON.stringify(betPayload),
+    });
+    expect(replayRes.status).toBe(201);
+    expect(replayRes.headers.get("idempotent-replayed")).toBe("true");
+    const replayBody = (await replayRes.json()) as { idempotentReplay: boolean; balance: { amount: string } };
+    expect(replayBody.idempotentReplay).toBe(true);
+    expect(replayBody.balance.amount).toBe("75.00");
+
+    // 7. Same Idempotency-Key with divergent payload -> 409 Conflict
+    const conflictRes = await fetch(`${baseUrl}/wagering/transactions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": betIdemKey,
+      },
+      body: JSON.stringify({
+        ...betPayload,
+        money: { amount: "30.00", currency: "BRL" },
+      }),
+    });
+    expect(conflictRes.status).toBe(409);
+
+    // 8. Insufficient funds BET 500.00 -> 422 Unprocessable Entity with failureCode=INSUFFICIENT_FUNDS
+    const overBetExt = `over-${randomUUID()}`;
+    const overRes = await fetch(`${baseUrl}/wagering/transactions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": `provider-a:${overBetExt}`,
+      },
+      body: JSON.stringify({
+        providerId: "provider-a",
+        externalTransactionId: overBetExt,
+        playerId,
+        walletId: wallet.id,
+        roundId: "round-http-2",
+        gameId: "fortune-chimp",
+        kind: "BET",
+        money: { amount: "500.00", currency: "BRL" },
+      }),
+    });
+    expect(overRes.status).toBe(422);
+    const overBody = (await overRes.json()) as { status: string; failureCode: string };
+    expect(overBody.status).toBe("REJECTED");
+    expect(overBody.failureCode).toBe("INSUFFICIENT_FUNDS");
+
+    // 9. Out-of-order ROLLBACK -> 202 Accepted (PENDING_REFERENCE)
+    const oooRbExt = `ooo-rb-${randomUUID()}`;
+    const oooRes = await fetch(`${baseUrl}/wagering/transactions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": `provider-a:${oooRbExt}`,
+      },
+      body: JSON.stringify({
+        providerId: "provider-a",
+        externalTransactionId: oooRbExt,
+        playerId,
+        walletId: wallet.id,
+        roundId: "round-ooo-http",
+        gameId: "fortune-chimp",
+        kind: "ROLLBACK",
+        money: { amount: "10.00", currency: "BRL" },
+        referenceExternalTransactionId: `future-bet-${randomUUID()}`,
+      }),
+    });
+    expect(oooRes.status).toBe(202);
+    const oooBody = (await oooRes.json()) as { status: string };
+    expect(oooBody.status).toBe("PENDING_REFERENCE");
+
+    // 10. Query endpoints: GET wallet, GET ledger (with cursor), GET transaction by ID & external ID
+    const getWalletRes = await fetch(`${baseUrl}/wallets/${wallet.id}`);
+    expect(getWalletRes.status).toBe(200);
+
+    const ledgerRes = await fetch(`${baseUrl}/wallets/${wallet.id}/ledger?limit=1`);
+    expect(ledgerRes.status).toBe(200);
+    const ledgerPage1 = (await ledgerRes.json()) as {
+      items: unknown[];
+      nextCursor: string | null;
+    };
+    expect(ledgerPage1.items.length).toBe(1);
+    expect(ledgerPage1.nextCursor).not.toBeNull();
+
+    const badCursorRes = await fetch(`${baseUrl}/wallets/${wallet.id}/ledger?cursor=invalid`);
+    expect(badCursorRes.status).toBe(400);
+
+    const txByIdRes = await fetch(`${baseUrl}/wagering/transactions/${betBody.transactionId}`);
+    expect(txByIdRes.status).toBe(200);
+
+    const txByExtRes = await fetch(
+      `${baseUrl}/providers/provider-a/wagering/transactions/${betExtId}`,
+    );
+    expect(txByExtRes.status).toBe(200);
+
+    // 11. POST /wallets/:walletId/reconciliation & GET /ops/checkup -> 200 OK
+    const recRes = await fetch(`${baseUrl}/wallets/${wallet.id}/reconciliation`, {
+      method: "POST",
+    });
+    expect(recRes.status).toBe(200);
+    const recBody = (await recRes.json()) as { consistent: boolean };
+    expect(recBody.consistent).toBe(true);
+
+    const checkupRes = await fetch(`${baseUrl}/ops/checkup`);
+    expect(checkupRes.status).toBe(200);
+  });
+
+  it("enforces cryptographic OIDC/JWKS Bearer validation (AUTH_MODE=jwks), backoffice RBAC and cross-provider anti-IDOR", async () => {
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const jwk = await exportJWK(publicKey);
+    jwk.kid = "test-kid-1";
+    jwk.alg = "RS256";
+    jwk.use = "sig";
+
+    // Spin up ephemeral local OIDC JWKS server
+    const jwksServer: HttpServer = createServer((req, res) => {
+      if (req.url === "/certs") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ keys: [jwk] }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => jwksServer.listen(0, "127.0.0.1", resolve));
+    const jwksPort = (jwksServer.address() as AddressInfo).port;
+    const issuer = `http://127.0.0.1:${jwksPort}/realms/wagering`;
+
+    process.env.AUTH_MODE = "jwks";
+    process.env.AUTH_JWKS_URI = `http://127.0.0.1:${jwksPort}/certs`;
+    process.env.AUTH_ISSUER = issuer;
+    process.env.AUTH_AUDIENCE = "wagering-processor";
+    resetAppEnvCache();
+
+    const jwksApp = await NestFactory.create<NestExpressApplication>(AppModule, {
+      logger: new StructuredLogger(),
+      bodyParser: true,
+    });
+    await jwksApp.listen(0, "127.0.0.1");
+    const jwksAppUrl = `http://127.0.0.1:${(jwksApp.getHttpServer().address() as AddressInfo).port}`;
+
+    try {
+      // 1. Public health routes remain accessible without Authorization token (§2 & §9)
+      const liveRes = await fetch(`${jwksAppUrl}/health/live`);
+      expect(liveRes.status).toBe(200);
+
+      // 2. Unauthenticated business route is blocked with 401 Unauthorized
+      const unauthRes = await fetch(`${jwksAppUrl}/ops/checkup`);
+      expect(unauthRes.status).toBe(401);
+
+      // Mint real RS256 JWTs for backoffice, provider-a, and provider-b
+      const backofficeJwt = await new SignJWT({ scope: "wallets:write ops:reconcile" })
+        .setProtectedHeader({ alg: "RS256", kid: "test-kid-1" })
+        .setSubject("backoffice-admin")
+        .setIssuer(issuer)
+        .setAudience("wagering-processor")
+        .setExpirationTime("5m")
+        .sign(privateKey);
+
+      const providerAJwt = await new SignJWT({
+        provider_id: "provider-a",
+        scope: "wagering:write wagering:read",
+      })
+        .setProtectedHeader({ alg: "RS256", kid: "test-kid-1" })
+        .setSubject("client-provider-a")
+        .setIssuer(issuer)
+        .setAudience("wagering-processor")
+        .setExpirationTime("5m")
+        .sign(privateKey);
+
+      const providerBJwt = await new SignJWT({
+        provider_id: "provider-b",
+        scope: "wagering:write wagering:read",
+      })
+        .setProtectedHeader({ alg: "RS256", kid: "test-kid-1" })
+        .setSubject("client-provider-b")
+        .setIssuer(issuer)
+        .setAudience("wagering-processor")
+        .setExpirationTime("5m")
+        .sign(privateKey);
+
+      // 3. Provider token CANNOT create wallets (403 Forbidden)
+      const providerCreateWallet = await fetch(`${jwksAppUrl}/wallets`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${providerAJwt}`,
+        },
+        body: JSON.stringify({
+          playerId: `p-${randomUUID()}`,
+          initialBalance: { amount: "100.00", currency: "BRL" },
+        }),
+      });
+      expect(providerCreateWallet.status).toBe(403);
+
+      // 4. Backoffice JWT creates wallet -> 201 Created
+      const playerId = `jwks-player-${randomUUID()}`;
+      const createRes = await fetch(`${jwksAppUrl}/wallets`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${backofficeJwt}`,
+        },
+        body: JSON.stringify({
+          playerId,
+          initialBalance: { amount: "50.00", currency: "BRL" },
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const secWallet = (await createRes.json()) as { id: string };
+
+      // 5. Provider-A submits valid BET -> 201 Created
+      const extA = `jwks-bet-${randomUUID()}`;
+      const betARes = await fetch(`${jwksAppUrl}/wagering/transactions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${providerAJwt}`,
+          "Idempotency-Key": `provider-a:${extA}`,
+        },
+        body: JSON.stringify({
+          providerId: "provider-a",
+          externalTransactionId: extA,
+          playerId,
+          walletId: secWallet.id,
+          roundId: "r-sec",
+          gameId: "fortune-chimp",
+          kind: "BET",
+          money: { amount: "10.00", currency: "BRL" },
+        }),
+      });
+      expect(betARes.status).toBe(201);
+      const betABody = (await betARes.json()) as { transactionId: string };
+
+      // 6. Anti-IDOR: Provider-B cannot spoof providerId="provider-a" (403) nor read Provider-A's tx (404/403)
+      const spoofRes = await fetch(`${jwksAppUrl}/wagering/transactions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${providerBJwt}`,
+          "Idempotency-Key": `provider-a:spoof-${randomUUID()}`,
+        },
+        body: JSON.stringify({
+          providerId: "provider-a",
+          externalTransactionId: `spoof-${randomUUID()}`,
+          playerId,
+          walletId: secWallet.id,
+          roundId: "r-sec",
+          gameId: "fortune-chimp",
+          kind: "BET",
+          money: { amount: "5.00", currency: "BRL" },
+        }),
+      });
+      expect(spoofRes.status).toBe(403);
+
+      const idorById = await fetch(
+        `${jwksAppUrl}/wagering/transactions/${betABody.transactionId}`,
+        { headers: { Authorization: `Bearer ${providerBJwt}` } },
+      );
+      expect(idorById.status).toBe(404);
+
+      const idorByExt = await fetch(
+        `${jwksAppUrl}/providers/provider-a/wagering/transactions/${extA}`,
+        { headers: { Authorization: `Bearer ${providerBJwt}` } },
+      );
+      expect(idorByExt.status).toBe(403);
+    } finally {
+      await jwksApp.close();
+      await new Promise<void>((resolve) => jwksServer.close(() => resolve()));
+      process.env.AUTH_MODE = "noop";
+      delete process.env.AUTH_JWKS_URI;
+      delete process.env.AUTH_ISSUER;
+      delete process.env.AUTH_AUDIENCE;
+      resetAppEnvCache();
+    }
+  });
+});

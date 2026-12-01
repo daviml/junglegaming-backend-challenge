@@ -1,0 +1,112 @@
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpStatus,
+  Param,
+  Post,
+  Req,
+  Res,
+} from "@nestjs/common";
+import type { Response } from "express";
+import { ProcessWagerTransactionUseCase } from "../../../application/use-cases/process-wager-transaction.use-case";
+import { GetWagerTransactionUseCase } from "../../../application/use-cases/queries.use-case";
+import { DomainInvariantError, WagerTransactionStatus } from "../../../domain";
+import { CorrelationContext } from "../../../infrastructure/observability/correlation.context";
+import type { AuthenticatedRequest } from "../guards/auth.guard";
+import { SubmitWagerTransactionHttpSchema } from "../schemas/http.schemas";
+
+function resolveSemanticHttpStatus(status: WagerTransactionStatus): number {
+  switch (status) {
+    case WagerTransactionStatus.Processed:
+      return HttpStatus.CREATED;
+    case WagerTransactionStatus.PendingReference:
+      return HttpStatus.ACCEPTED;
+    case WagerTransactionStatus.Rejected:
+      return HttpStatus.UNPROCESSABLE_ENTITY;
+    case WagerTransactionStatus.Pending:
+      return HttpStatus.ACCEPTED;
+    case WagerTransactionStatus.Failed:
+      return HttpStatus.INTERNAL_SERVER_ERROR;
+  }
+}
+
+@Controller()
+export class WageringController {
+  public constructor(
+    private readonly processWager: ProcessWagerTransactionUseCase,
+    private readonly getTransaction: GetWagerTransactionUseCase,
+  ) {}
+
+  @Post("wagering/transactions")
+  public async submitTransaction(
+    @Headers("idempotency-key") idempotencyKeyHeader: string | string[] | undefined,
+    @Body() rawBody: unknown,
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ): Promise<void> {
+    const idempotencyKey =
+      typeof idempotencyKeyHeader === "string" ? idempotencyKeyHeader.trim() : "";
+
+    if (!idempotencyKey) {
+      throw new DomainInvariantError(
+        "MISSING_IDEMPOTENCY_KEY",
+        "Header 'Idempotency-Key' is mandatory for POST /wagering/transactions",
+      );
+    }
+
+    const body = SubmitWagerTransactionHttpSchema.parse(rawBody);
+    const correlationId = CorrelationContext.get()?.correlationId ?? "http-wager";
+
+    CorrelationContext.enrich({
+      providerId: body.providerId,
+      walletId: body.walletId,
+    });
+
+    const outcome = await this.processWager.execute({
+      idempotencyKey,
+      providerId: body.providerId,
+      externalTransactionId: body.externalTransactionId,
+      playerId: body.playerId,
+      walletId: body.walletId,
+      roundId: body.roundId,
+      gameId: body.gameId,
+      kind: body.kind,
+      money: body.money,
+      referenceExternalTransactionId: body.referenceExternalTransactionId,
+      correlationId,
+      callerProviderId:
+        req.principal?.role === "provider" ? req.principal.providerId : undefined,
+      channel: "http",
+    });
+
+    CorrelationContext.enrich({ transactionId: outcome.transactionId });
+
+    res.setHeader("Idempotent-Replayed", outcome.idempotentReplay ? "true" : "false");
+    res.status(resolveSemanticHttpStatus(outcome.status)).json(outcome);
+  }
+
+  @Get("wagering/transactions/:transactionId")
+  public async findById(
+    @Param("transactionId") transactionId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    CorrelationContext.enrich({ transactionId });
+    return this.getTransaction.getById(transactionId, req.principal);
+  }
+
+  @Get("providers/:providerId/wagering/transactions/:externalTransactionId")
+  public async findByProviderExternalId(
+    @Param("providerId") providerId: string,
+    @Param("externalTransactionId") externalTransactionId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    CorrelationContext.enrich({ providerId });
+    return this.getTransaction.getByProviderAndExternalId(
+      providerId,
+      externalTransactionId,
+      req.principal,
+    );
+  }
+}

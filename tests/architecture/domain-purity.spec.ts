@@ -3,6 +3,9 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import "reflect-metadata";
 import { HealthController } from "../../src/presentation/http/controllers/health.controller";
+import { OpsController } from "../../src/presentation/http/controllers/ops.controller";
+import { WageringController } from "../../src/presentation/http/controllers/wagering.controller";
+import { WalletsController } from "../../src/presentation/http/controllers/wallets.controller";
 import { IS_PUBLIC_ROUTE_KEY } from "../../src/presentation/http/decorators/public.decorator";
 
 const ROOT = process.cwd();
@@ -62,10 +65,22 @@ describe("Architecture & Security Boundary Guardrails", () => {
     }
   });
 
-  it("enforces explicit @Public() metadata only on operational health/metrics endpoints", () => {
+  it("enforces explicit @Public() metadata only on operational health/metrics endpoints (deny-by-default ratchet)", () => {
     const proto = HealthController.prototype;
     expect(Reflect.getMetadata(IS_PUBLIC_ROUTE_KEY, proto.live)).toBe(true);
     expect(Reflect.getMetadata(IS_PUBLIC_ROUTE_KEY, proto.ready)).toBe(true);
     expect(Reflect.getMetadata(IS_PUBLIC_ROUTE_KEY, proto.prometheusMetrics)).toBe(true);
+
+    const protectedControllers = [WalletsController, WageringController, OpsController];
+    for (const ctrl of protectedControllers) {
+      expect(Reflect.getMetadata(IS_PUBLIC_ROUTE_KEY, ctrl)).toBeUndefined();
+      for (const key of Object.getOwnPropertyNames(ctrl.prototype)) {
+        if (key === "constructor") continue;
+        const handler = (ctrl.prototype as unknown as Record<string, unknown>)[key];
+        if (typeof handler === "function") {
+          expect(Reflect.getMetadata(IS_PUBLIC_ROUTE_KEY, handler)).toBeUndefined();
+        }
+      }
+    }
   });
 });
