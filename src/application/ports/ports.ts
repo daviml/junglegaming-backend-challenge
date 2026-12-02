@@ -89,8 +89,21 @@ export interface TransactionalContext {
   outbox: OutboxRepositoryPort;
 }
 
+/**
+ * Opções de isolamento da transação. `REPEATABLE READ` + `readOnly` garante um snapshot
+ * MVCC único para todas as leituras (sem bloquear escritas concorrentes), eliminando
+ * falsos positivos em auditorias multi-query como a reconciliação.
+ */
+export interface TransactionOptions {
+  isolationLevel?: "READ COMMITTED" | "REPEATABLE READ";
+  readOnly?: boolean;
+}
+
 export interface UnitOfWorkPort {
-  runInTransaction<T>(work: (ctx: TransactionalContext) => Promise<T>): Promise<T>;
+  runInTransaction<T>(
+    work: (ctx: TransactionalContext) => Promise<T>,
+    options?: TransactionOptions,
+  ): Promise<T>;
 }
 
 export type PrincipalRole = "provider" | "backoffice";

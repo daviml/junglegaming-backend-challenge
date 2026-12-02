@@ -487,4 +487,52 @@ describe("Phase 3 — Application Use Cases, Idempotency, Pending References & C
     expect(parityCheck?.status).toBe("pass");
     expect(chainCheck?.status).toBe("pass");
   });
+
+  it("never reports false-positive reconciliation divergence under concurrent bets (REPEATABLE READ snapshot)", async () => {
+    const playerId = `player-snapshot-${randomUUID()}`;
+    const wallet = await openWallet.execute({
+      playerId,
+      initialBalance: { amount: "1000.00", currency: "BRL" },
+      correlationId: "corr-snapshot-open",
+    });
+
+    const betPromises = Array.from({ length: 40 }, (_, idx) => {
+      const extId = `bet-snapshot-${randomUUID()}`;
+      return processWager.execute({
+        idempotencyKey: `provider-a:${extId}`,
+        providerId: "provider-a",
+        externalTransactionId: extId,
+        playerId,
+        walletId: wallet.id,
+        roundId: `round-snapshot-${idx}`,
+        gameId: "fortune-chimp",
+        kind: WagerTransactionKind.Bet,
+        money: { amount: "5.00", currency: "BRL" },
+        correlationId: `corr-snapshot-bet-${idx}`,
+        channel: "http",
+      });
+    });
+    const reconcilePromises = Array.from({ length: 25 }, () =>
+      reconcileWallet.execute(wallet.id),
+    );
+    const checkupPromises = Array.from({ length: 5 }, () => checkup.runFullCheckup());
+
+    const [, reconciliations, reports] = await Promise.all([
+      Promise.all(betPromises),
+      Promise.all(reconcilePromises),
+      Promise.all(checkupPromises),
+    ]);
+
+    const inconsistent = reconciliations.filter((r) => !r.consistent);
+    expect(inconsistent).toHaveLength(0);
+
+    const parityStatuses = reports.map(
+      (r) => r.checks.find((c) => c.name === "WALLET_LEDGER_PARITY")?.status,
+    );
+    expect(parityStatuses.every((s) => s === "pass")).toBe(true);
+
+    const finalRec = await reconcileWallet.execute(wallet.id);
+    expect(finalRec.consistent).toBe(true);
+    expect(finalRec.storedBalance).toEqual({ amount: "800.00", currency: "BRL" });
+  });
 });

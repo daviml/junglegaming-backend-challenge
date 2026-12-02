@@ -1,6 +1,10 @@
 import { Injectable } from "@nestjs/common";
 import { TransactionContext } from "@mikro-orm/core";
-import { TransactionalContext, UnitOfWorkPort } from "../../application/ports/ports";
+import {
+  TransactionalContext,
+  TransactionOptions,
+  UnitOfWorkPort,
+} from "../../application/ports/ports";
 import { loadAppEnv } from "../config/env.config";
 import { MetricsService } from "../observability/metrics.service";
 import { DatabaseService } from "./database.service";
@@ -53,6 +57,7 @@ export class MikroOrmUnitOfWork implements UnitOfWorkPort {
 
   public async runInTransaction<T>(
     work: (ctx: TransactionalContext) => Promise<T>,
+    options?: TransactionOptions,
   ): Promise<T> {
     const env = loadAppEnv();
     const fork = this.database.getOrm().em.fork({ clear: true });
@@ -60,6 +65,16 @@ export class MikroOrmUnitOfWork implements UnitOfWorkPort {
     try {
       return await fork.transactional(
         async (txEm) => {
+          // `SET TRANSACTION` precisa ser o primeiro comando, antes de qualquer query
+          // que abra o snapshot da transação.
+          if (options?.isolationLevel === "REPEATABLE READ" && options?.readOnly) {
+            await txEm.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+          } else if (options?.isolationLevel === "REPEATABLE READ") {
+            await txEm.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+          } else if (options?.readOnly) {
+            await txEm.execute("SET TRANSACTION READ ONLY");
+          }
+
           await txEm.execute(`SET LOCAL lock_timeout = '${env.DB_LOCK_TIMEOUT_MS}ms'`);
           await txEm.execute(`SET LOCAL statement_timeout = '${env.DB_STATEMENT_TIMEOUT_MS}ms'`);
 
