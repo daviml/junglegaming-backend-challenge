@@ -7,7 +7,7 @@ import type { NestExpressApplication } from "@nestjs/platform-express";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { AppModule } from "../../src/app.module";
-import { resetAppEnvCache } from "../../src/infrastructure/config/env.config";
+import { loadAppEnv, resetAppEnvCache } from "../../src/infrastructure/config/env.config";
 import { StructuredLogger } from "../../src/infrastructure/observability/structured-logger.service";
 import { DatabaseService } from "../../src/infrastructure/persistence/database.service";
 
@@ -530,5 +530,117 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
       delete process.env.AUTH_AUDIENCE;
       resetAppEnvCache();
     }
+  });
+
+  it("denies JWT without provider_id and without backoffice claims/scopes (prevents privilege escalation)", async () => {
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const jwk = await exportJWK(publicKey);
+    jwk.kid = "test-kid-escalation";
+    jwk.alg = "RS256";
+    jwk.use = "sig";
+
+    const jwksServer: HttpServer = createServer((req, res) => {
+      if (req.url === "/certs") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ keys: [jwk] }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => jwksServer.listen(0, "127.0.0.1", resolve));
+    const jwksPort = (jwksServer.address() as AddressInfo).port;
+    const issuer = `http://127.0.0.1:${jwksPort}/realms/wagering`;
+
+    process.env.AUTH_MODE = "jwks";
+    process.env.AUTH_JWKS_URI = `http://127.0.0.1:${jwksPort}/certs`;
+    process.env.AUTH_ISSUER = issuer;
+    process.env.AUTH_AUDIENCE = "wagering-processor";
+    resetAppEnvCache();
+
+    const jwksApp = await NestFactory.create<NestExpressApplication>(AppModule, {
+      logger: new StructuredLogger(),
+      bodyParser: true,
+    });
+    await jwksApp.listen(0, "127.0.0.1");
+    const jwksAppUrl = `http://127.0.0.1:${(jwksApp.getHttpServer().address() as AddressInfo).port}`;
+
+    try {
+      const unprivilegedJwt = await new SignJWT({ scope: "openid profile" })
+        .setProtectedHeader({ alg: "RS256", kid: "test-kid-escalation" })
+        .setSubject("regular-user-1")
+        .setIssuer(issuer)
+        .setAudience("wagering-processor")
+        .setExpirationTime("5m")
+        .sign(privateKey);
+
+      const createWalletRes = await fetch(`${jwksAppUrl}/wallets`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${unprivilegedJwt}`,
+        },
+        body: JSON.stringify({
+          playerId: `p-${randomUUID()}`,
+          initialBalance: { amount: "100.00", currency: "BRL" },
+        }),
+      });
+      expect(createWalletRes.status).toBe(403);
+      const createWalletBody = (await createWalletRes.json()) as { code?: string };
+      expect(createWalletBody.code).toBe("INSUFFICIENT_SCOPE");
+
+      const checkupRes = await fetch(`${jwksAppUrl}/ops/checkup`, {
+        headers: { Authorization: `Bearer ${unprivilegedJwt}` },
+      });
+      expect(checkupRes.status).toBe(403);
+      const checkupBody = (await checkupRes.json()) as { code?: string };
+      expect(checkupBody.code).toBe("INSUFFICIENT_SCOPE");
+    } finally {
+      await jwksApp.close();
+      await new Promise<void>((resolve) => jwksServer.close(() => resolve()));
+      process.env.AUTH_MODE = "noop";
+      delete process.env.AUTH_JWKS_URI;
+      delete process.env.AUTH_ISSUER;
+      delete process.env.AUTH_AUDIENCE;
+      resetAppEnvCache();
+    }
+  });
+
+  it("rejects unknown Bearer tokens in AUTH_MODE=noop with 401 and accepts explicit Bearer backoffice", async () => {
+    const unknownRes = await fetch(`${baseUrl}/ops/checkup`, {
+      headers: { Authorization: "Bearer banana" },
+    });
+    expect(unknownRes.status).toBe(401);
+
+    const backofficeRes = await fetch(`${baseUrl}/ops/checkup`, {
+      headers: { Authorization: "Bearer backoffice" },
+    });
+    expect(backofficeRes.status).toBe(200);
+  });
+
+  it("refuses AUTH_MODE=noop in production without override and requires AUTH_AUDIENCE in jwks mode", () => {
+    expect(() =>
+      loadAppEnv({
+        NODE_ENV: "production",
+        AUTH_MODE: "noop",
+      }),
+    ).toThrow(/ALLOW_INSECURE_NOOP_AUTH=true/);
+
+    const overridden = loadAppEnv({
+      NODE_ENV: "production",
+      AUTH_MODE: "noop",
+      ALLOW_INSECURE_NOOP_AUTH: "true",
+    });
+    expect(overridden.AUTH_MODE).toBe("noop");
+    expect(overridden.ALLOW_INSECURE_NOOP_AUTH).toBe("true");
+
+    expect(() =>
+      loadAppEnv({
+        NODE_ENV: "production",
+        AUTH_MODE: "jwks",
+        AUTH_JWKS_URI: "http://127.0.0.1:8081/certs",
+        AUTH_ISSUER: "http://127.0.0.1:8081/realms/wagering",
+      }),
+    ).toThrow(/AUTH_AUDIENCE/);
   });
 });

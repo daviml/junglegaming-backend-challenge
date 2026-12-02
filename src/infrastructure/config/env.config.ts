@@ -42,6 +42,7 @@ const EnvSchema = z.object({
   AUTH_JWKS_URI: z.string().url().optional(),
   AUTH_ISSUER: z.string().min(1).optional(),
   AUTH_AUDIENCE: z.string().min(1).optional(),
+  ALLOW_INSECURE_NOOP_AUTH: z.enum(["true", "false"]).default("false"),
 });
 
 export type AppEnv = z.infer<typeof EnvSchema> & {
@@ -63,8 +64,23 @@ export function loadAppEnv(raw: NodeJS.ProcessEnv = process.env): AppEnv {
 
   const parsed = EnvSchema.parse(raw);
 
-  if (parsed.AUTH_MODE === "jwks" && (!parsed.AUTH_JWKS_URI || !parsed.AUTH_ISSUER)) {
-    throw new Error("AUTH_MODE=jwks requires AUTH_JWKS_URI and AUTH_ISSUER to be configured");
+  if (
+    parsed.AUTH_MODE === "jwks" &&
+    (!parsed.AUTH_JWKS_URI || !parsed.AUTH_ISSUER || !parsed.AUTH_AUDIENCE)
+  ) {
+    throw new Error(
+      "AUTH_MODE=jwks requires AUTH_JWKS_URI, AUTH_ISSUER and AUTH_AUDIENCE to be configured",
+    );
+  }
+
+  if (
+    parsed.NODE_ENV === "production" &&
+    parsed.AUTH_MODE === "noop" &&
+    parsed.ALLOW_INSECURE_NOOP_AUTH !== "true"
+  ) {
+    throw new Error(
+      "AUTH_MODE=noop is forbidden when NODE_ENV=production unless ALLOW_INSECURE_NOOP_AUTH=true is explicitly set",
+    );
   }
 
   const rolesSet = new Set(

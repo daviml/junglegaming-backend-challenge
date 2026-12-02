@@ -78,6 +78,7 @@ services:
       SQS_COMMANDS_DLQ_NAME: wager-transactions-dlq.fifo
       SQS_EVENTS_QUEUE_NAME: wagering-events.fifo
       AUTH_MODE: noop
+      ALLOW_INSECURE_NOOP_AUTH: "true"
     depends_on:
       postgres:
         condition: service_healthy
@@ -109,6 +110,7 @@ services:
       SQS_COMMANDS_DLQ_NAME: wager-transactions-dlq.fifo
       SQS_EVENTS_QUEUE_NAME: wagering-events.fifo
       AUTH_MODE: noop
+      ALLOW_INSECURE_NOOP_AUTH: "true"
 
   app-3:
     <<: *app-template
@@ -128,6 +130,7 @@ services:
       SQS_COMMANDS_DLQ_NAME: wager-transactions-dlq.fifo
       SQS_EVENTS_QUEUE_NAME: wagering-events.fifo
       AUTH_MODE: noop
+      ALLOW_INSECURE_NOOP_AUTH: "true"
 
   nginx:
     image: nginx:1.27-alpine

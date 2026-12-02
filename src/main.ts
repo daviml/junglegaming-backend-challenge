@@ -9,6 +9,12 @@ async function bootstrap(): Promise<void> {
   const env = loadAppEnv();
   const logger = new StructuredLogger();
 
+  if (env.NODE_ENV === "production" && env.AUTH_MODE === "noop") {
+    logger.warn(
+      "SECURITY WARNING: Running with AUTH_MODE=noop in production mode via ALLOW_INSECURE_NOOP_AUTH=true",
+    );
+  }
+
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     logger,
     bodyParser: true,
