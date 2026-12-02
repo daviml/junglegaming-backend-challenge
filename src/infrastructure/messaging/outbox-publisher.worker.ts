@@ -83,6 +83,7 @@ export class OutboxPublisherWorker
           batchSize: env.OUTBOX_BATCH_SIZE,
           now,
           leaseSeconds: env.OUTBOX_LEASE_SECONDS,
+          maxAttempts: env.OUTBOX_MAX_ATTEMPTS,
         });
       });
 
@@ -143,6 +144,23 @@ export class OutboxPublisherWorker
                 error: err instanceof Error ? err.message : String(err),
               },
             );
+
+            if (msg.attempts >= env.OUTBOX_MAX_ATTEMPTS) {
+              this.logger.error(
+                "Outbox message exhausted max retry attempts; wallet lane quarantined for operator inspection",
+                {
+                  eventId: msg.id,
+                  walletId: msg.aggregateId,
+                  eventType: msg.eventType,
+                  attempts: msg.attempts,
+                },
+              );
+              this.metrics.dlqMessagesTotal.inc({
+                queue: "outbox_quarantine",
+                reason: "MAX_ATTEMPTS_EXHAUSTED",
+              });
+            }
+
             // Stop publishing subsequent events for this wallet so order is never violated!
             break;
           }
@@ -180,6 +198,7 @@ export class OutboxPublisherWorker
         .getOrm()
         .em.fork()
         .execute<Array<{ max_lag_seconds: string }>>(
+          // Keep quarantined (max-attempts) messages in the lag so it stays elevated until resolved.
           `SELECT COALESCE(MAX(EXTRACT(EPOCH FROM (NOW() - occurred_at))), 0)::text AS max_lag_seconds
              FROM outbox_messages
             WHERE published_at IS NULL`,

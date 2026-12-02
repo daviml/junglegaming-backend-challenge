@@ -31,6 +31,7 @@ const EnvSchema = z.object({
   OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(50).default(250),
   OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(500).default(50),
   OUTBOX_LEASE_SECONDS: z.coerce.number().int().min(5).default(30),
+  OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(15),
   PENDING_REF_POLL_INTERVAL_MS: z.coerce.number().int().min(100).default(1000),
   PENDING_REF_LEASE_SECONDS: z.coerce.number().int().min(2).default(15),
   PENDING_REF_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(10),

@@ -75,6 +75,8 @@ export interface OutboxRepositoryPort {
     batchSize: number;
     now: Date;
     leaseSeconds: number;
+    /** Teto de tentativas; mensagens com `attempts >= maxAttempts` quarentenam a carteira. Default `15`. */
+    maxAttempts?: number;
   }): Promise<OutboxMessage[]>;
   markPublished(id: string, publishedAt: Date): Promise<void>;
   markPublishedMany(ids: string[], publishedAt: Date): Promise<void>;

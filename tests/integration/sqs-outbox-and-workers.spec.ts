@@ -13,6 +13,7 @@ import { SqsService } from "../../src/infrastructure/messaging/sqs.service";
 import { WagerSqsConsumerWorker } from "../../src/infrastructure/messaging/wager-sqs-consumer.worker";
 import { StructuredLogger } from "../../src/infrastructure/observability/structured-logger.service";
 import { DatabaseService } from "../../src/infrastructure/persistence/database.service";
+import { PgOutboxRepository } from "../../src/infrastructure/persistence/repositories/outbox.repository";
 
 describe("Phase 5 — AWS SQS FIFO Consumer, Persistent Inbox, Outbox Publisher, DLQ & Crash Recovery (Real Postgres + MiniStack)", () => {
   let app: INestApplicationContext;
@@ -279,5 +280,206 @@ describe("Phase 5 — AWS SQS FIFO Consumer, Persistent Inbox, Outbox Publisher,
       .map((m) => m.MessageAttributes?.dlqReason?.StringValue)
       .sort();
     expect(reasons).toEqual(["INVALID_JSON", "SCHEMA_VALIDATION_FAILED"]);
+  });
+
+  describe("Outbox strict per-wallet FIFO lanes and max-attempts quarantine", () => {
+    const insertOutboxEvents = async (
+      walletId: string,
+      count: number,
+      attemptsFor: (index: number) => number = () => 0,
+    ): Promise<string[]> => {
+      const em = app.get(DatabaseService).getOrm().em.fork();
+      const ids: string[] = [];
+      const dueAt = new Date(Date.now() - 1_000);
+      for (let i = 0; i < count; i++) {
+        const id = randomUUID();
+        await em.execute(
+          `INSERT INTO outbox_messages (id, aggregate_id, event_type, payload, occurred_at, attempts, next_attempt_at)
+           VALUES (?, ?, 'OutboxFifoTestEvent', ?::jsonb, ?, ?, ?)`,
+          [id, walletId, JSON.stringify({ index: i }), dueAt, attemptsFor(i), dueAt],
+        );
+        ids.push(id);
+      }
+      return ids;
+    };
+
+    /** Temporarily leases every other pending row so the claim under test only sees `walletId`. */
+    const isolateWallet = async (walletId: string): Promise<() => Promise<void>> => {
+      const em = app.get(DatabaseService).getOrm().em.fork();
+      const hidden = await em.execute<Array<{ id: string }>>(
+        `UPDATE outbox_messages
+            SET lease_until = 'infinity'
+          WHERE published_at IS NULL
+            AND lease_until IS NULL
+            AND aggregate_id <> ?
+         RETURNING id`,
+        [walletId],
+      );
+      return async () => {
+        if (hidden.length === 0) {
+          return;
+        }
+        await em.execute(
+          `UPDATE outbox_messages SET lease_until = NULL WHERE id IN (${hidden.map(() => "?").join(", ")})`,
+          hidden.map((r) => r.id),
+        );
+      };
+    };
+
+    const cleanupWallet = async (walletId: string): Promise<void> => {
+      await app
+        .get(DatabaseService)
+        .getOrm()
+        .em.fork()
+        .execute(
+          `UPDATE outbox_messages
+              SET published_at = NOW(), lease_until = NULL, next_attempt_at = NULL
+            WHERE aggregate_id = ? AND published_at IS NULL`,
+          [walletId],
+        );
+    };
+
+    it("preserves strict per-wallet FIFO claim order when two publishers claim concurrently", async () => {
+      const walletId = randomUUID();
+      const ids = await insertOutboxEvents(walletId, 12);
+      const restore = await isolateWallet(walletId);
+
+      try {
+        const db = app.get(DatabaseService);
+        const now = new Date();
+        let releasePublisherA!: () => void;
+        const publisherAMayCommit = new Promise<void>((resolve) => {
+          releasePublisherA = resolve;
+        });
+        let signalAClaimed!: () => void;
+        const publisherAClaimed = new Promise<void>((resolve) => {
+          signalAClaimed = resolve;
+        });
+
+        // Publisher A claims and keeps its claim transaction OPEN (lease not committed yet)
+        // while Publisher B claims concurrently — the exact window where SKIP LOCKED alone
+        // would let B claim seq 6..10 of the same wallet.
+        const [claimedA, claimedB] = await Promise.all([
+          db.getOrm().em.fork().transactional(async (tx) => {
+            const claimed = await new PgOutboxRepository(tx).claimDueBatch({
+              batchSize: 5,
+              now,
+              leaseSeconds: 30,
+            });
+            signalAClaimed();
+            await publisherAMayCommit;
+            return claimed;
+          }),
+          (async () => {
+            await publisherAClaimed;
+            try {
+              return await db.getOrm().em.fork().transactional(async (tx) =>
+                new PgOutboxRepository(tx).claimDueBatch({ batchSize: 5, now, leaseSeconds: 30 }),
+              );
+            } finally {
+              releasePublisherA();
+            }
+          })(),
+        ]);
+
+        const laneA = claimedA.filter((m) => m.aggregateId === walletId);
+        const laneB = claimedB.filter((m) => m.aggregateId === walletId);
+        expect(laneA.map((m) => m.id)).toEqual(ids.slice(0, 5));
+        expect(laneB.length).toBe(0);
+      } finally {
+        await restore();
+        await cleanupWallet(walletId);
+      }
+    });
+
+    it("keeps the wallet lane skipped by a second publisher after the first claim commits its lease", async () => {
+      const walletId = randomUUID();
+      const ids = await insertOutboxEvents(walletId, 12);
+      const restore = await isolateWallet(walletId);
+
+      try {
+        const db = app.get(DatabaseService);
+        const now = new Date();
+        const claim = () =>
+          db
+            .getOrm()
+            .em.fork()
+            .transactional(async (tx) =>
+              new PgOutboxRepository(tx).claimDueBatch({ batchSize: 5, now, leaseSeconds: 30 }),
+            );
+
+        const [first, second] = await Promise.all([claim(), claim()]);
+        const lanes = [first, second].map((c) => c.filter((m) => m.aggregateId === walletId));
+        const nonEmpty = lanes.filter((lane) => lane.length > 0);
+
+        expect(nonEmpty.length).toBe(1);
+        expect(nonEmpty[0]!.map((m) => m.id)).toEqual(ids.slice(0, 5));
+
+        const third = await claim();
+        expect(third.filter((m) => m.aggregateId === walletId).length).toBe(0);
+      } finally {
+        await restore();
+        await cleanupWallet(walletId);
+      }
+    });
+
+    it("quarantines outbox lane after OUTBOX_MAX_ATTEMPTS is reached", async () => {
+      const maxAttempts = 3;
+      const walletId = randomUUID();
+      await insertOutboxEvents(walletId, 3, (i) => (i === 0 ? maxAttempts : 0));
+      const restore = await isolateWallet(walletId);
+
+      try {
+        const db = app.get(DatabaseService);
+        const claim = () =>
+          db
+            .getOrm()
+            .em.fork()
+            .transactional(async (tx) =>
+              new PgOutboxRepository(tx).claimDueBatch({
+                batchSize: 10,
+                now: new Date(),
+                leaseSeconds: 30,
+                maxAttempts,
+              }),
+            );
+
+        // Head message exhausted max attempts: it is never re-claimed and blocks later events.
+        for (let round = 0; round < 3; round++) {
+          const claimed = await claim();
+          expect(claimed.filter((m) => m.aggregateId === walletId).length).toBe(0);
+        }
+      } finally {
+        await restore();
+        await cleanupWallet(walletId);
+      }
+    });
+
+    it("still claims a wallet lane whose head message is below OUTBOX_MAX_ATTEMPTS", async () => {
+      const maxAttempts = 3;
+      const walletId = randomUUID();
+      const ids = await insertOutboxEvents(walletId, 3, (i) => (i === 0 ? maxAttempts - 1 : 0));
+      const restore = await isolateWallet(walletId);
+
+      try {
+        const claimed = await app
+          .get(DatabaseService)
+          .getOrm()
+          .em.fork()
+          .transactional(async (tx) =>
+            new PgOutboxRepository(tx).claimDueBatch({
+              batchSize: 10,
+              now: new Date(),
+              leaseSeconds: 30,
+              maxAttempts,
+            }),
+          );
+
+        expect(claimed.filter((m) => m.aggregateId === walletId).map((m) => m.id)).toEqual(ids);
+      } finally {
+        await restore();
+        await cleanupWallet(walletId);
+      }
+    });
   });
 });

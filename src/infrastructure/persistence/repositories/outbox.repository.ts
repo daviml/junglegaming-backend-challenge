@@ -15,6 +15,8 @@ interface RawOutboxRow {
   published_at: Date | string | null;
 }
 
+export const DEFAULT_OUTBOX_MAX_ATTEMPTS = 15;
+
 export class PgOutboxRepository implements OutboxRepositoryPort {
   public constructor(private readonly em: EntityManager) {}
 
@@ -51,16 +53,87 @@ export class PgOutboxRepository implements OutboxRepositoryPort {
 
   /**
    * Faz claim concorrente em lote ordenado por `seq` (`FOR UPDATE SKIP LOCKED` + lease),
-   * pulando carteiras (`aggregate_id`) que já possuam lease ativo em outro worker ou
-   * mensagem anterior aguardando backoff — preservando ordem FIFO estrita por carteira
-   * com alto throughput mesmo em hot wallets (§11).
+   * preservando ordem FIFO estrita por carteira (`aggregate_id`) mesmo com múltiplos
+   * publishers simultâneos (§11).
+   *
+   * Executado em duas instruções dentro da MESMA transação (`READ COMMITTED`):
+   * 1. Seleciona as carteiras elegíveis (sem lease ativo, sem backoff pendente e sem
+   *    mensagem em quarentena por `attempts >= maxAttempts`) e adquire
+   *    `pg_try_advisory_xact_lock(hashtext('outbox_lane:' || aggregate_id))` em cada uma.
+   *    Advisory locks transacionais são visíveis imediatamente entre transações
+   *    concorrentes (antes do `COMMIT`) — um segundo publisher recebe `false` e pula a
+   *    carteira inteira, em vez de o `SKIP LOCKED` pular apenas as linhas travadas e
+   *    reivindicar `seq` posteriores da mesma carteira.
+   * 2. Faz o claim das linhas apenas das carteiras travadas, com um snapshot NOVO tirado
+   *    depois da aquisição do lock: se outro publisher fez claim da carteira e comitou
+   *    entre a leitura da etapa 1 e a aquisição do lock, seu `lease_until` já está
+   *    visível aqui e a carteira é descartada (`locked_wallets`).
+   * Os locks são liberados automaticamente no `COMMIT`, quando o `lease_until` gravado
+   * já está visível para os demais publishers.
    */
   public async claimDueBatch(params: {
     batchSize: number;
     now: Date;
     leaseSeconds: number;
+    maxAttempts?: number;
   }): Promise<OutboxMessage[]> {
+    const maxAttempts = params.maxAttempts ?? DEFAULT_OUTBOX_MAX_ATTEMPTS;
     const leaseUntil = new Date(params.now.getTime() + params.leaseSeconds * 1_000);
+
+    const lockedLanes = await this.em.execute<Array<{ aggregate_id: string }>>(
+      `WITH locked_wallets AS (
+         SELECT DISTINCT aggregate_id
+           FROM outbox_messages
+          WHERE published_at IS NULL
+            AND lease_until IS NOT NULL
+            AND lease_until > ?
+       ),
+       blocked_wallets AS (
+         SELECT DISTINCT aggregate_id
+           FROM outbox_messages
+          WHERE published_at IS NULL
+            AND (
+              (next_attempt_at IS NOT NULL AND next_attempt_at > ?)
+              OR attempts >= ?
+            )
+       )
+       SELECT sub.aggregate_id
+         FROM (
+           SELECT o.aggregate_id, MIN(o.seq) AS min_seq
+             FROM outbox_messages o
+            WHERE o.published_at IS NULL
+              AND o.attempts < ?
+              AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= ?)
+              AND (o.lease_until IS NULL OR o.lease_until <= ?)
+              AND NOT EXISTS (
+                SELECT 1 FROM locked_wallets lw WHERE lw.aggregate_id = o.aggregate_id
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM blocked_wallets bw WHERE bw.aggregate_id = o.aggregate_id
+              )
+            GROUP BY o.aggregate_id
+            ORDER BY min_seq ASC
+            LIMIT ?
+         ) sub
+        WHERE pg_try_advisory_xact_lock(hashtext('outbox_lane:' || sub.aggregate_id::text))
+        ORDER BY sub.min_seq ASC`,
+      [
+        params.now, // locked_wallets: lease_until > ?
+        params.now, // blocked_wallets: next_attempt_at > ?
+        maxAttempts, // blocked_wallets: attempts >= ?
+        maxAttempts, // eligible: o.attempts < ?
+        params.now, // eligible: o.next_attempt_at <= ?
+        params.now, // eligible: o.lease_until <= ?
+        params.batchSize, // eligible: LIMIT ?
+      ],
+    );
+
+    if (lockedLanes.length === 0) {
+      return [];
+    }
+
+    const laneIds = lockedLanes.map((r) => r.aggregate_id);
+    const lanePlaceholders = laneIds.map(() => "?").join(", ");
 
     const rows = await this.em.execute<RawOutboxRow[]>(
       `WITH locked_wallets AS (
@@ -70,24 +143,28 @@ export class PgOutboxRepository implements OutboxRepositoryPort {
             AND lease_until IS NOT NULL
             AND lease_until > ?
        ),
-       backoff_wallets AS (
+       blocked_wallets AS (
          SELECT DISTINCT aggregate_id
            FROM outbox_messages
           WHERE published_at IS NULL
-            AND next_attempt_at IS NOT NULL
-            AND next_attempt_at > ?
+            AND (
+              (next_attempt_at IS NOT NULL AND next_attempt_at > ?)
+              OR attempts >= ?
+            )
        ),
        claimable AS (
          SELECT o.id, o.seq
            FROM outbox_messages o
-          WHERE o.published_at IS NULL
+          WHERE o.aggregate_id IN (${lanePlaceholders})
+            AND o.published_at IS NULL
+            AND o.attempts < ?
             AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= ?)
             AND (o.lease_until IS NULL OR o.lease_until <= ?)
             AND NOT EXISTS (
               SELECT 1 FROM locked_wallets lw WHERE lw.aggregate_id = o.aggregate_id
             )
             AND NOT EXISTS (
-              SELECT 1 FROM backoff_wallets bw WHERE bw.aggregate_id = o.aggregate_id
+              SELECT 1 FROM blocked_wallets bw WHERE bw.aggregate_id = o.aggregate_id
             )
           ORDER BY o.seq ASC
           LIMIT ?
@@ -103,7 +180,17 @@ export class PgOutboxRepository implements OutboxRepositoryPort {
                    target.next_attempt_at, target.lease_until, target.published_at
        )
        SELECT * FROM claimed_rows ORDER BY seq ASC`,
-      [params.now, params.now, params.now, params.now, params.batchSize, leaseUntil],
+      [
+        params.now, // locked_wallets: lease_until > ?
+        params.now, // blocked_wallets: next_attempt_at > ?
+        maxAttempts, // blocked_wallets: attempts >= ?
+        ...laneIds, // claimable: aggregate_id IN (...)
+        maxAttempts, // claimable: o.attempts < ?
+        params.now, // claimable: o.next_attempt_at <= ?
+        params.now, // claimable: o.lease_until <= ?
+        params.batchSize, // claimable: LIMIT ?
+        leaseUntil, // claimed_rows: SET lease_until = ?
+      ],
     );
 
     return rows.map((r) => this.toDomain(r));
