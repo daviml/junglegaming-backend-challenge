@@ -21,8 +21,10 @@ export interface SystemCheckupReport {
 
 /**
  * Motor contínuo de verificação de invariantes financeiras e saúde operacional.
- * Verifica paridade global `wallets.balance == Σ(ledger)`, continuidade encadeada de versões,
- * transações presas em `PENDING_REFERENCE`, lag da Transactional Outbox e profundidade da DLQ.
+ * Verifica paridade global `wallets.balance == Σ(ledger)`, continuidade encadeada de versões e
+ * paridade da ponta do ledger com `wallets`, cobertura `wager_transactions -> ledger`,
+ * transações presas em `PENDING_REFERENCE`, lag/quarentena da Transactional Outbox,
+ * mensagens órfãs na Inbox e profundidade total (visíveis + em voo) da DLQ.
  */
 @Injectable()
 export class SystemCheckupService {
@@ -38,7 +40,7 @@ export class SystemCheckupService {
     const env = loadAppEnv();
     const checks: CheckupItemResult[] = [];
 
-    // Checks SQL #1–#4 rodam num único snapshot MVCC (REPEATABLE READ READ ONLY), evitando
+    // Checks SQL rodam num único snapshot MVCC (REPEATABLE READ READ ONLY), evitando
     // falsos positivos quando apostas comitam entre as queries. Não bloqueia escritas.
     await this.database.getOrm().em.fork().transactional(async (txEm) => {
       await txEm.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
@@ -73,7 +75,7 @@ export class SystemCheckupService {
         details: { totalWallets, divergentWallets },
       });
 
-      // 2. Ledger Chain Continuity (balance_before == prev.balance_after)
+      // 2. Ledger Chain Continuity & Tail Parity (balance_before == prev.balance_after & latest == wallets)
       const chainRows = await txEm.execute<Array<{ broken_links: string }>>(
         `WITH ordered AS (
            SELECT wallet_id,
@@ -91,13 +93,72 @@ export class SystemCheckupService {
          FROM ordered`,
       );
       const brokenLinks = Number(chainRows[0]?.broken_links ?? "0");
+
+      const tailRows = await txEm.execute<Array<{ tail_mismatches: string }>>(
+        `WITH latest_ledger AS (
+           SELECT DISTINCT ON (wallet_id)
+                  wallet_id,
+                  balance_after,
+                  wallet_version
+             FROM wallet_ledger_entries
+            ORDER BY wallet_id, wallet_version DESC
+         )
+         SELECT COUNT(*) FILTER (
+           WHERE (ll.wallet_id IS NULL AND (w.balance <> 0 OR w.version <> 1))
+              OR (ll.wallet_id IS NOT NULL AND (w.balance <> ll.balance_after OR w.version <> ll.wallet_version))
+         )::text AS tail_mismatches
+           FROM wallets w
+           LEFT JOIN latest_ledger ll ON ll.wallet_id = w.id`,
+      );
+      const tailMismatches = Number(tailRows[0]?.tail_mismatches ?? "0");
+
       checks.push({
         name: "LEDGER_CHAIN_CONTINUITY",
-        status: brokenLinks === 0 ? "pass" : "fail",
-        details: { brokenLinks },
+        status: brokenLinks === 0 && tailMismatches === 0 ? "pass" : "fail",
+        details: { brokenLinks, tailMismatches },
       });
 
-      // 3. Expired PENDING_REFERENCE transactions
+      // 3. Transaction vs Ledger Coverage + Stuck PENDING / FAILED Transactions
+      const txCoverageRows = await txEm.execute<
+        Array<{
+          processed_without_ledger: string;
+          stuck_pending_count: string;
+          failed_count: string;
+        }>
+      >(
+        `SELECT
+           COUNT(*) FILTER (
+             WHERE wt.status = 'PROCESSED'
+               AND wt.kind <> 'LOSS'
+               AND wle.id IS NULL
+           )::text AS processed_without_ledger,
+           COUNT(*) FILTER (
+             WHERE wt.status = 'PENDING'
+               AND EXTRACT(EPOCH FROM (NOW() - wt.created_at)) > 60
+           )::text AS stuck_pending_count,
+           COUNT(*) FILTER (
+             WHERE wt.status = 'FAILED'
+           )::text AS failed_count
+         FROM wager_transactions wt
+         LEFT JOIN wallet_ledger_entries wle ON wle.transaction_id = wt.id`,
+      );
+      const processedWithoutLedger = Number(txCoverageRows[0]?.processed_without_ledger ?? "0");
+      const stuckPendingCount = Number(txCoverageRows[0]?.stuck_pending_count ?? "0");
+      const failedCount = Number(txCoverageRows[0]?.failed_count ?? "0");
+      const txCoverageStatus: CheckupItemResult["status"] =
+        processedWithoutLedger > 0
+          ? "fail"
+          : stuckPendingCount > 0 || failedCount > 0
+            ? "warn"
+            : "pass";
+
+      checks.push({
+        name: "TRANSACTION_LEDGER_COVERAGE",
+        status: txCoverageStatus,
+        details: { processedWithoutLedger, stuckPendingCount, failedCount },
+      });
+
+      // 4. Expired PENDING_REFERENCE transactions
       const stuckRows = await txEm.execute<Array<{ expired_count: string; active_pending_count: string }>>(
         `SELECT COUNT(*) FILTER (WHERE EXTRACT(EPOCH FROM (NOW() - created_at)) > ?)::text AS expired_count,
                 COUNT(*)::text AS active_pending_count
@@ -113,27 +174,68 @@ export class SystemCheckupService {
         details: { activePending, expiredPending, ttlSeconds: env.PENDING_REF_TTL_SECONDS },
       });
 
-      // 4. Outbox Lag & Pending Event Count
-      const outboxRows = await txEm.execute<Array<{ pending_count: string; max_lag_seconds: string }>>(
+      // 5. Outbox Lag, Pending Event Count & Quarantined Lanes
+      const outboxRows = await txEm.execute<
+        Array<{
+          pending_count: string;
+          max_lag_seconds: string;
+          max_attempts: string;
+          quarantined_count: string;
+        }>
+      >(
         `SELECT COUNT(*)::text AS pending_count,
-                COALESCE(MAX(EXTRACT(EPOCH FROM (NOW() - occurred_at))), 0)::text AS max_lag_seconds
+                COALESCE(MAX(EXTRACT(EPOCH FROM (NOW() - occurred_at))), 0)::text AS max_lag_seconds,
+                COALESCE(MAX(attempts), 0)::text AS max_attempts,
+                COUNT(*) FILTER (WHERE attempts >= ?)::text AS quarantined_count
            FROM outbox_messages
           WHERE published_at IS NULL`,
+        [env.OUTBOX_MAX_ATTEMPTS],
       );
       const pendingOutbox = Number(outboxRows[0]?.pending_count ?? "0");
       const maxLagSeconds = Math.max(0, Number(outboxRows[0]?.max_lag_seconds ?? "0"));
+      const maxAttempts = Number(outboxRows[0]?.max_attempts ?? "0");
+      const quarantinedCount = Number(outboxRows[0]?.quarantined_count ?? "0");
       this.metrics.outboxLagSeconds.set(maxLagSeconds);
+
+      const outboxStatus: CheckupItemResult["status"] =
+        quarantinedCount > 0 || maxLagSeconds >= 300
+          ? "fail"
+          : maxLagSeconds >= 30
+            ? "warn"
+            : "pass";
 
       checks.push({
         name: "OUTBOX_PUBLISHER_LAG",
-        status: maxLagSeconds < 30 ? "pass" : "warn",
-        details: { pendingOutbox, maxLagSeconds: Number(maxLagSeconds.toFixed(3)) },
+        status: outboxStatus,
+        details: {
+          pendingOutbox,
+          maxLagSeconds: Number(maxLagSeconds.toFixed(3)),
+          maxAttempts,
+          quarantinedCount,
+        },
+      });
+
+      // 6. Stale Unprocessed Inbox Messages
+      const inboxRows = await txEm.execute<Array<{ stale_unprocessed_count: string }>>(
+        `SELECT COUNT(*)::text AS stale_unprocessed_count
+           FROM inbox_messages
+          WHERE processed_at IS NULL
+            AND EXTRACT(EPOCH FROM (NOW() - received_at)) > 120`,
+      );
+      const staleUnprocessed = Number(inboxRows[0]?.stale_unprocessed_count ?? "0");
+
+      checks.push({
+        name: "INBOX_STUCK_MESSAGES",
+        status: staleUnprocessed > 0 ? "warn" : "pass",
+        details: { staleUnprocessed },
       });
     });
 
     // SQS fica FORA da transação para não segurar conexão do pool durante I/O HTTP.
 
-    // 5. SQS Dead Letter Queue Depth
+    // 7. SQS Dead Letter Queue Depth (visible + in-flight)
+    let visibleMessages = 0;
+    let inFlightMessages = 0;
     let dlqMessages = 0;
     let dlqReachable = true;
     try {
@@ -144,10 +246,15 @@ export class SystemCheckupService {
         const attrs = await this.sqs.client.send(
           new GetQueueAttributesCommand({
             QueueUrl: dlqUrlRes.QueueUrl,
-            AttributeNames: ["ApproximateNumberOfMessages"],
+            AttributeNames: [
+              "ApproximateNumberOfMessages",
+              "ApproximateNumberOfMessagesNotVisible",
+            ],
           }),
         );
-        dlqMessages = Number(attrs.Attributes?.ApproximateNumberOfMessages ?? "0");
+        visibleMessages = Number(attrs.Attributes?.ApproximateNumberOfMessages ?? "0");
+        inFlightMessages = Number(attrs.Attributes?.ApproximateNumberOfMessagesNotVisible ?? "0");
+        dlqMessages = visibleMessages + inFlightMessages;
       }
     } catch {
       dlqReachable = false;
@@ -156,7 +263,13 @@ export class SystemCheckupService {
     checks.push({
       name: "SQS_DLQ_DEPTH",
       status: !dlqReachable || dlqMessages > 0 ? "warn" : "pass",
-      details: { dlqReachable, dlqMessages, queueName: env.SQS_COMMANDS_DLQ_NAME },
+      details: {
+        dlqReachable,
+        visibleMessages,
+        inFlightMessages,
+        dlqMessages,
+        queueName: env.SQS_COMMANDS_DLQ_NAME,
+      },
     });
 
     const hasFail = checks.some((c) => c.status === "fail");

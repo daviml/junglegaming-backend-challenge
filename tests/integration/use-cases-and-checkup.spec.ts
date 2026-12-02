@@ -1,5 +1,11 @@
 import "reflect-metadata";
 import { randomUUID } from "node:crypto";
+import {
+  DeleteMessageCommand,
+  GetQueueUrlCommand,
+  ReceiveMessageCommand,
+  SendMessageCommand,
+} from "@aws-sdk/client-sqs";
 import type { INestApplicationContext } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -23,7 +29,9 @@ import {
   WagerTransactionKind,
   WagerTransactionStatus,
 } from "../../src/domain";
+import { loadAppEnv } from "../../src/infrastructure/config/env.config";
 import { SystemCheckupService } from "../../src/infrastructure/diagnostics/system-checkup.service";
+import { SqsService } from "../../src/infrastructure/messaging/sqs.service";
 import { StructuredLogger } from "../../src/infrastructure/observability/structured-logger.service";
 import { DatabaseService } from "../../src/infrastructure/persistence/database.service";
 
@@ -534,5 +542,136 @@ describe("Phase 3 — Application Use Cases, Idempotency, Pending References & C
     const finalRec = await reconcileWallet.execute(wallet.id);
     expect(finalRec.consistent).toBe(true);
     expect(finalRec.storedBalance).toEqual({ amount: "800.00", currency: "BRL" });
+  });
+
+  it("verifies all extended checkup invariants including TRANSACTION_LEDGER_COVERAGE, INBOX_STUCK_MESSAGES and in-flight DLQ messages", async () => {
+    const db = app.get(DatabaseService);
+    const sqs = app.get(SqsService);
+    const env = loadAppEnv();
+    const em = db.getOrm().em.fork();
+
+    const baseline = await checkup.runFullCheckup();
+    const chainCheck = baseline.checks.find((c) => c.name === "LEDGER_CHAIN_CONTINUITY");
+    const coverageCheck = baseline.checks.find((c) => c.name === "TRANSACTION_LEDGER_COVERAGE");
+    const outboxCheck = baseline.checks.find((c) => c.name === "OUTBOX_PUBLISHER_LAG");
+    const inboxCheck = baseline.checks.find((c) => c.name === "INBOX_STUCK_MESSAGES");
+    const dlqCheck = baseline.checks.find((c) => c.name === "SQS_DLQ_DEPTH");
+
+    expect(chainCheck?.status).toBe("pass");
+    expect(chainCheck?.details).toEqual({ brokenLinks: 0, tailMismatches: 0 });
+    expect(coverageCheck?.status).toBe("pass");
+    expect(coverageCheck?.details).toEqual({
+      processedWithoutLedger: 0,
+      stuckPendingCount: 0,
+      failedCount: 0,
+    });
+    expect(outboxCheck).toBeDefined();
+    expect(typeof outboxCheck?.details.maxAttempts).toBe("number");
+    expect(typeof outboxCheck?.details.quarantinedCount).toBe("number");
+    expect(inboxCheck).toBeDefined();
+    expect(dlqCheck).toBeDefined();
+    expect(typeof dlqCheck?.details.visibleMessages).toBe("number");
+    expect(typeof dlqCheck?.details.inFlightMessages).toBe("number");
+    expect(dlqCheck?.details.dlqMessages).toBe(
+      Number(dlqCheck?.details.visibleMessages) + Number(dlqCheck?.details.inFlightMessages),
+    );
+
+    // Inject a stale unprocessed inbox message and an in-flight DLQ message, then verify detection
+    const staleMessageId = `stale-inbox-${randomUUID()}`;
+    let dlqUrl: string | undefined;
+    let receiptHandle: string | undefined;
+
+    try {
+      await em.execute(
+        `INSERT INTO inbox_messages (consumer_name, message_id, payload_hash, received_at, processed_at)
+         VALUES (?, ?, ?, NOW() - INTERVAL '5 minutes', NULL)`,
+        ["wagering-sqs-consumer", staleMessageId, "deadbeef"],
+      );
+
+      const urlRes = await sqs.client.send(
+        new GetQueueUrlCommand({ QueueName: env.SQS_COMMANDS_DLQ_NAME }),
+      );
+      dlqUrl = urlRes.QueueUrl;
+
+      if (dlqUrl) {
+        const dedupId = `checkup-inflight-${randomUUID()}`;
+        await sqs.client.send(
+          new SendMessageCommand({
+            QueueUrl: dlqUrl,
+            MessageBody: JSON.stringify({ test: "in-flight-dlq-checkup" }),
+            MessageGroupId: "checkup-dlq-test",
+            MessageDeduplicationId: dedupId,
+          }),
+        );
+
+        const received = await sqs.client.send(
+          new ReceiveMessageCommand({
+            QueueUrl: dlqUrl,
+            MaxNumberOfMessages: 1,
+            VisibilityTimeout: 30,
+          }),
+        );
+        receiptHandle = received.Messages?.[0]?.ReceiptHandle;
+      }
+
+      const detected = await checkup.runFullCheckup();
+      const detectedInbox = detected.checks.find((c) => c.name === "INBOX_STUCK_MESSAGES");
+      expect(detectedInbox?.status).toBe("warn");
+      expect(Number(detectedInbox?.details.staleUnprocessed)).toBeGreaterThanOrEqual(1);
+
+      const detectedDlq = detected.checks.find((c) => c.name === "SQS_DLQ_DEPTH");
+      expect(dlqUrl).toBeDefined();
+      expect(receiptHandle).toBeDefined();
+      expect(detectedDlq?.status).toBe("warn");
+      expect(Number(detectedDlq?.details.dlqMessages)).toBeGreaterThanOrEqual(1);
+      expect(Number(detectedDlq?.details.inFlightMessages)).toBeGreaterThanOrEqual(1);
+    } finally {
+      await em.execute(
+        `DELETE FROM inbox_messages WHERE consumer_name = ? AND message_id = ?`,
+        ["wagering-sqs-consumer", staleMessageId],
+      );
+      if (dlqUrl && receiptHandle) {
+        await sqs.client.send(
+          new DeleteMessageCommand({
+            QueueUrl: dlqUrl,
+            ReceiptHandle: receiptHandle,
+          }),
+        );
+      }
+    }
+  });
+
+  it("escalates OUTBOX_PUBLISHER_LAG to fail (overallStatus: critical) when an outbox event exhausts max attempts", async () => {
+    const db = app.get(DatabaseService);
+    const env = loadAppEnv();
+    const em = db.getOrm().em.fork();
+    const quarantinedEventId = randomUUID();
+    const aggregateId = randomUUID();
+
+    try {
+      await em.execute(
+        `INSERT INTO outbox_messages (id, aggregate_id, event_type, payload, occurred_at, attempts, next_attempt_at, lease_until, published_at)
+         VALUES (?, ?, ?, ?::jsonb, NOW(), ?, NULL, NULL, NULL)`,
+        [
+          quarantinedEventId,
+          aggregateId,
+          "WalletBalanceChanged",
+          JSON.stringify({ eventId: quarantinedEventId }),
+          env.OUTBOX_MAX_ATTEMPTS,
+        ],
+      );
+
+      const report = await checkup.runFullCheckup();
+      const outboxCheck = report.checks.find((c) => c.name === "OUTBOX_PUBLISHER_LAG");
+
+      expect(outboxCheck?.status).toBe("fail");
+      expect(Number(outboxCheck?.details.quarantinedCount)).toBeGreaterThanOrEqual(1);
+      expect(Number(outboxCheck?.details.maxAttempts)).toBeGreaterThanOrEqual(
+        env.OUTBOX_MAX_ATTEMPTS,
+      );
+      expect(report.overallStatus).toBe("critical");
+    } finally {
+      await em.execute(`DELETE FROM outbox_messages WHERE id = ?`, [quarantinedEventId]);
+    }
   });
 });
