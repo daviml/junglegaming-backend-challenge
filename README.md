@@ -119,7 +119,7 @@ Todos os testes de integração e concorrência executam contra **PostgreSQL e S
 | `bun run test:integration` | Migrations `up/down`, constraints SQL, atomicidade transacional, Inbox/Outbox e DLQ |
 | `bun run test:concurrency` | Os 8 cenários obrigatórios de corrida real (50× paralelo, `100` vs `2×80`, ≥3 processos, `SIGKILL`) |
 | `bun run test:all` | Executa todas as suítes (`unit` + `architecture` + `integration` + `concurrency`) |
-| `bun run checkup` | Roda auditoria global de invariantes (paridade saldo × ledger, pendências, outbox lag e DLQ) |
+| `bun run checkup` | Roda as 7 verificações globais de invariantes (paridade saldo × ledger, cadeia do ledger, cobertura de transações, pendências, Outbox, Inbox e DLQ) |
 | `bun run test:load` | Executa bateria de carga (carteiras distribuídas + *hot wallet*) com reconciliação final |
 
 ---
@@ -189,7 +189,7 @@ curl -s -X POST http://localhost:8080/wallets/<WALLET_ID>/reconciliation
 ```bash
 curl -s http://localhost:8080/health/live
 curl -s http://localhost:8080/health/ready
-curl -s http://localhost:8080/ops/checkup   # auditoria global: saldo×ledger, cadeia, outbox lag e DLQ
+curl -s http://localhost:8080/ops/checkup   # 7 verificações globais: saldo×ledger, cadeia, cobertura, pendências, Outbox, Inbox e DLQ
 curl -s http://localhost:3000/metrics       # exposto internamente nas instâncias (bloqueado no Nginx público com 403)
 ```
 
@@ -270,8 +270,42 @@ Consulte [`.env.example`](./.env.example) para a lista completa. Principais par�
 | `APP_ROLES` | `api,consumer,outbox,pending-ref` | Papéis ativos no processo (permite escalar API e workers juntos ou separados) |
 | `DATABASE_URL` | `postgresql://wagering:wagering_secret@localhost:5432/wagering_db` | String de conexão do PostgreSQL |
 | `DB_LOCK_TIMEOUT_MS` | `2000` | Timeout máximo aguardando lock pessimista de carteira |
+| `DB_STATEMENT_TIMEOUT_MS` | `5000` | `statement_timeout` aplicado a cada transação |
 | `SQS_ENDPOINT` | `http://localhost:4566` | Endpoint do MiniStack / LocalStack / AWS SQS |
-| `AUTH_MODE` | `noop` | `jwks` (validação OIDC externa via JWKS) ou `noop` (atalho explícito de dev/teste; em `NODE_ENV=production` requer `ALLOW_INSECURE_NOOP_AUTH=true`) |
+| `SQS_MAX_RECEIVE_COUNT` | `5` | Entregas antes de a mensagem seguir para a DLQ |
+| `SQS_VISIBILITY_TIMEOUT_SECONDS` | `30` | `VisibilityTimeout` usado no consumo de `wager-transactions.fifo` |
+| `OUTBOX_LEASE_SECONDS` | `30` | Duração do lease de um lote reivindicado pelo publisher da Outbox (não é renovado) |
+| `OUTBOX_MAX_ATTEMPTS` | `15` | Tentativas de publicação antes de a carteira entrar em quarentena na Outbox |
+| `PENDING_REF_LEASE_SECONDS` | `15` | Lease de cada `PENDING_REFERENCE` reivindicada pelo worker |
+| `PENDING_REF_MAX_ATTEMPTS` | `10` | Tentativas antes de rejeitar com `REFERENCE_NOT_FOUND` |
+| `PENDING_REF_TTL_SECONDS` | `1800` | Idade máxima de uma `PENDING_REFERENCE` antes de expirar |
+| `AUTH_MODE` | `noop` | `jwks` (validação OIDC externa via JWKS; exige `AUTH_JWKS_URI`, `AUTH_ISSUER` e `AUTH_AUDIENCE` em processos com papel `api`) ou `noop` (atalho explícito de dev/teste; em `NODE_ENV=production` requer `ALLOW_INSECURE_NOOP_AUTH=true`) |
 | `ALLOW_INSECURE_NOOP_AUTH` | `false` | Opt-in explícito para permitir `AUTH_MODE=noop` com `NODE_ENV=production` (usado apenas no demo em containers) |
 | `WORKER_HEALTH_PORT` | *(opcional)* | Porta HTTP mínima (`/health/live`, `/health/ready`) para instâncias dedicadas de workers sem `api` em `APP_ROLES` |
 | `SUPPORTED_CURRENCIES` | `BRL,USD,EUR` | Lista ISO-4217 habilitada |
+
+### Operação: liberar uma carteira em quarentena na Outbox
+
+Quando a mensagem mais antiga de uma carteira falha `OUTBOX_MAX_ATTEMPTS` vezes, os eventos daquela carteira param de ser publicados (para não quebrar a ordem) e o check `OUTBOX_PUBLISHER_LAG` do `/ops/checkup` vai a `fail` com `quarantinedCount > 0`. As outras carteiras não são afetadas.
+
+1. **Identificar a mensagem bloqueante:**
+
+   ```sql
+   SELECT id, aggregate_id AS wallet_id, event_type, attempts, next_attempt_at, occurred_at
+     FROM outbox_messages
+    WHERE published_at IS NULL AND attempts >= 15  -- valor de OUTBOX_MAX_ATTEMPTS
+    ORDER BY aggregate_id, seq;
+   ```
+
+2. **Corrigir a causa raiz** usando os logs do publisher (`docker compose logs app-1 app-2 app-3`), por exemplo fila de eventos inexistente, credenciais ou permissão no SQS.
+3. **Liberar a carteira** zerando as tentativas da mensagem bloqueante (o publisher volta a pegá-la no próximo ciclo, na ordem original):
+
+   ```sql
+   UPDATE outbox_messages
+      SET attempts = 0, next_attempt_at = NOW(), lease_until = NULL
+    WHERE id = '<ID_DA_MENSAGEM>' AND published_at IS NULL;
+   ```
+
+4. Rodar `bun run checkup` (ou `GET /ops/checkup`) e confirmar que `OUTBOX_PUBLISHER_LAG` voltou a `pass`.
+
+No Docker Compose, o `psql` pode ser aberto com `docker compose exec postgres psql -U wagering -d wagering_db`.
