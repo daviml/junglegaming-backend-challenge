@@ -7,7 +7,8 @@ import { ALL_PERSISTENCE_SCHEMAS } from "../src/infrastructure/persistence/schem
 
 async function main(): Promise<void> {
   const direction = process.argv[2] ?? "up";
-  const env = loadAppEnv();
+  // O migrator não expõe HTTP: força o papel dedicado para não herdar as travas de `api`.
+  const env = loadAppEnv({ ...process.env, APP_ROLES: process.env.APP_ROLES ?? "migrator" });
 
   const orm = await MikroORM.init<PostgreSqlDriver>({
     driver: PostgreSqlDriver,

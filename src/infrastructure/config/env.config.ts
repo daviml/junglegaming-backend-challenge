@@ -69,7 +69,19 @@ export function loadAppEnv(raw: NodeJS.ProcessEnv = process.env): AppEnv {
     throw new Error("DATABASE_URL must be explicitly provided when NODE_ENV=production");
   }
 
+  const rolesSet = new Set(
+    parsed.APP_ROLES.split(",")
+      .map((r) => r.trim())
+      .filter(Boolean),
+  );
+
+  // As travas de autenticação só se aplicam a processos que expõem a borda HTTP.
+  // Processos sem o papel `api` (migrator, checkup, workers dedicados) não
+  // autenticam requisições e não devem exigir credenciais de IdP para subir.
+  const exposesHttpApi = rolesSet.has("api");
+
   if (
+    exposesHttpApi &&
     parsed.AUTH_MODE === "jwks" &&
     (!parsed.AUTH_JWKS_URI || !parsed.AUTH_ISSUER || !parsed.AUTH_AUDIENCE)
   ) {
@@ -79,6 +91,7 @@ export function loadAppEnv(raw: NodeJS.ProcessEnv = process.env): AppEnv {
   }
 
   if (
+    exposesHttpApi &&
     parsed.NODE_ENV === "production" &&
     parsed.AUTH_MODE === "noop" &&
     parsed.ALLOW_INSECURE_NOOP_AUTH !== "true"
@@ -87,12 +100,6 @@ export function loadAppEnv(raw: NodeJS.ProcessEnv = process.env): AppEnv {
       "AUTH_MODE=noop is forbidden when NODE_ENV=production unless ALLOW_INSECURE_NOOP_AUTH=true is explicitly set",
     );
   }
-
-  const rolesSet = new Set(
-    parsed.APP_ROLES.split(",")
-      .map((r) => r.trim())
-      .filter(Boolean),
-  );
 
   const currencies = parsed.SUPPORTED_CURRENCIES.split(",")
     .map((c) => c.trim().toUpperCase())
