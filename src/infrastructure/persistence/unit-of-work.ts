@@ -14,7 +14,49 @@ import { PgOutboxRepository } from "./repositories/outbox.repository";
 import { PgWagerTransactionRepository } from "./repositories/wager-transaction.repository";
 import { PgWalletRepository } from "./repositories/wallet.repository";
 
-const PG_LOCK_CONFLICT_CODES = new Set(["55P03", "40P01", "40001"]);
+/**
+ * SQLSTATEs do PostgreSQL considerados transitórios (seguros para retry com a mesma
+ * `Idempotency-Key`): lock/concorrência, `statement_timeout` e indisponibilidade do servidor.
+ * A classe `08xxx` (Connection Exception) é tratada por prefixo em `isTransientDatabaseFailure`.
+ *
+ * ATENÇÃO: violações de constraint (`23505`, `23503`, `23514`) e erros de dados
+ * (`22001`, `22003`) NUNCA podem entrar aqui — `ProcessWagerTransactionUseCase` depende
+ * de receber `23505` intacto para resolver corridas cross-wallet de `Idempotency-Key`.
+ */
+const PG_TRANSIENT_SQLSTATES = new Set([
+  // Lock / concorrência
+  "55P03", // lock_not_available (lock_timeout)
+  "40P01", // deadlock_detected
+  "40001", // serialization_failure
+  // Timeout de query
+  "57014", // query_canceled (statement_timeout)
+  // Indisponibilidade / recursos do servidor
+  "53300", // too_many_connections
+  "53400", // configuration_limit_exceeded
+  "57P01", // admin_shutdown
+  "57P02", // crash_shutdown
+  "57P03", // cannot_connect_now
+]);
+
+/** Códigos de erro de rede/sistema operacional e de drivers PG (pg / postgres.js). */
+const NETWORK_TRANSIENT_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EPIPE",
+  "CONNECTION_ENDED",
+  "CONNECT_TIMEOUT",
+]);
+
+/** Mensagens de timeout/queda emitidas por Knex/Tarn/pg ao adquirir ou perder conexões. */
+const TRANSIENT_MESSAGE_FRAGMENTS = [
+  "Knex: Timeout acquiring a connection",
+  "Connection terminated unexpectedly",
+];
+
+const MAX_CAUSE_DEPTH = 5;
 
 export class TransientDatabaseError extends Error {
   public readonly sqlState?: string;
@@ -41,6 +83,53 @@ export function extractPgSqlState(err: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+function readStringProp(obj: object, key: string): string | undefined {
+  const value = (obj as Record<string, unknown>)[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+/**
+ * Classifica falhas de banco/pool como transitórias (`503` + `Retry-After`) ou não.
+ * Função pura: inspeciona `code`/`sqlState`/`name`/`message` do erro e de sua cadeia `cause`.
+ */
+export function isTransientDatabaseFailure(err: unknown): { transient: boolean; code?: string } {
+  let current: unknown = err;
+  let firstCode: string | undefined;
+
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) {
+    if (typeof current !== "object" || current === null) {
+      break;
+    }
+
+    const codes = [readStringProp(current, "code"), readStringProp(current, "sqlState")].filter(
+      (c): c is string => c !== undefined,
+    );
+    firstCode ??= codes[0];
+
+    for (const code of codes) {
+      if (PG_TRANSIENT_SQLSTATES.has(code) || /^08[0-9A-Z]{3}$/.test(code)) {
+        return { transient: true, code };
+      }
+      if (NETWORK_TRANSIENT_CODES.has(code)) {
+        return { transient: true, code };
+      }
+    }
+
+    const name = readStringProp(current, "name");
+    const message = readStringProp(current, "message");
+    if (name === "TimeoutError") {
+      return { transient: true, code: codes[0] ?? "TimeoutError" };
+    }
+    if (message && TRANSIENT_MESSAGE_FRAGMENTS.some((fragment) => message.includes(fragment))) {
+      return { transient: true, code: codes[0] };
+    }
+
+    current = (current as { cause?: unknown }).cause;
+  }
+
+  return { transient: false, code: firstCode };
 }
 
 /**
@@ -91,12 +180,15 @@ export class MikroOrmUnitOfWork implements UnitOfWorkPort {
         { ctx: TransactionContext.currentTransactionContext() },
       );
     } catch (err: unknown) {
-      const sqlState = extractPgSqlState(err);
-      if (sqlState && PG_LOCK_CONFLICT_CODES.has(sqlState)) {
+      if (err instanceof TransientDatabaseError) {
+        throw err;
+      }
+      const classification = isTransientDatabaseFailure(err);
+      if (classification.transient) {
         this.metrics.lockConflictsTotal.inc({ operation: "unit_of_work" });
         throw new TransientDatabaseError(
-          err instanceof Error ? err.message : "Database lock/serialization timeout",
-          sqlState,
+          err instanceof Error ? err.message : "Transient database unavailability or timeout",
+          classification.code,
         );
       }
       throw err;
