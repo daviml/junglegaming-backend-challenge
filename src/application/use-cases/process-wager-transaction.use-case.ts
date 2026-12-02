@@ -453,30 +453,43 @@ export class ProcessWagerTransactionUseCase {
           receivedAt: now,
         });
         const inboxRes = await ctx.inbox.tryInsert(inboxMsg);
-        if (!inboxRes.inserted && inboxRes.existing?.isProcessed()) {
-          const prev =
-            (await ctx.transactions.findByProviderAndIdempotencyKey(
-              input.providerId,
-              idempotencyKey,
-            )) ??
-            (await ctx.transactions.findByProviderAndExternalId(
-              input.providerId,
-              input.externalTransactionId,
-            ));
-
-          if (prev) {
+        if (!inboxRes.inserted && inboxRes.existing) {
+          if (inboxRes.existing.payloadHash !== payloadHash) {
             this.observability.recordDuplicate({
               source: "sqs_inbox",
-              outcome: "replay",
+              outcome: "conflict",
             });
-            const wallet = await ctx.wallets.findById(prev.walletId);
-            return {
-              transactionId: prev.id,
-              status: prev.status,
-              balance: (prev.observedBalance ?? wallet?.balance ?? Money.zero(money.currency)).toJSON(),
-              ...(prev.failureCode ? { failureCode: prev.failureCode } : {}),
-              idempotentReplay: true,
-            };
+            throw new ConflictError(
+              "IDEMPOTENCY_CONFLICT",
+              `SQS messageId '${input.inboxEnvelope.messageId}' was already received with a different payload`,
+            );
+          }
+
+          if (inboxRes.existing.isProcessed()) {
+            const prev =
+              (await ctx.transactions.findByProviderAndIdempotencyKey(
+                input.providerId,
+                idempotencyKey,
+              )) ??
+              (await ctx.transactions.findByProviderAndExternalId(
+                input.providerId,
+                input.externalTransactionId,
+              ));
+
+            if (prev) {
+              this.observability.recordDuplicate({
+                source: "sqs_inbox",
+                outcome: "replay",
+              });
+              const wallet = await ctx.wallets.findById(prev.walletId);
+              return {
+                transactionId: prev.id,
+                status: prev.status,
+                balance: (prev.observedBalance ?? wallet?.balance ?? Money.zero(money.currency)).toJSON(),
+                ...(prev.failureCode ? { failureCode: prev.failureCode } : {}),
+                idempotentReplay: true,
+              };
+            }
           }
         }
       }

@@ -262,15 +262,26 @@ export class WagerSqsConsumerWorker
           ? classification.reason
           : "MAX_RECEIVE_COUNT_EXHAUSTED";
 
-        await this.routeToDlq({
-          dlqUrl,
-          commandsQueueUrl,
-          receiptHandle,
-          rawBody,
-          sqsMessageId: msg.MessageId ?? "unknown",
-          reason: dlqReason,
-          receiveCount,
-        });
+        try {
+          await this.routeToDlq({
+            dlqUrl,
+            commandsQueueUrl,
+            receiptHandle,
+            rawBody,
+            sqsMessageId: msg.MessageId ?? "unknown",
+            reason: dlqReason,
+            receiveCount,
+          });
+        } catch (dlqErr: unknown) {
+          this.logger.error(
+            "Failed to route message to SQS DLQ; leaving message unacknowledged for broker redelivery",
+            {
+              sqsMessageId: msg.MessageId,
+              reason: dlqReason,
+              error: dlqErr instanceof Error ? dlqErr.message : String(dlqErr),
+            },
+          );
+        }
         return;
       }
 

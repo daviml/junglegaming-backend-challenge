@@ -280,6 +280,171 @@ describe("Phase 5 — AWS SQS FIFO Consumer, Persistent Inbox, Outbox Publisher,
       .map((m) => m.MessageAttributes?.dlqReason?.StringValue)
       .sort();
     expect(reasons).toEqual(["INVALID_JSON", "SCHEMA_VALIDATION_FAILED"]);
+
+    for (const m of dlqMessages) {
+      if (m.ReceiptHandle) {
+        await sqs.deleteMessage(dlqUrl, m.ReceiptHandle);
+      }
+    }
+  });
+
+  it("routes SQS message to DLQ when duplicate messageId arrives with a mutated payloadHash", async () => {
+    const commandsUrl = await sqs.resolveQueueUrl(commandsQueueName);
+    const dlqUrl = await sqs.resolveQueueUrl(dlqName);
+
+    const playerId = `sqs-dup-hash-player-${randomUUID()}`;
+    const wallet = await openWallet.execute({
+      playerId,
+      initialBalance: { amount: "100.00", currency: "BRL" },
+      correlationId: "corr-sqs-dup-hash-open",
+    });
+
+    const dupMessageId = `msg-dup-hash-${randomUUID()}`;
+    const firstExtId = `ext-dup-hash-1-${randomUUID()}`;
+    const secondExtId = `ext-dup-hash-2-${randomUUID()}`;
+
+    // 1. Original valid BET of 20.00 BRL
+    await sqs.sendFifoMessage({
+      queueUrl: commandsUrl,
+      messageGroupId: wallet.id,
+      messageDeduplicationId: `dedup-orig-${randomUUID()}`,
+      body: JSON.stringify({
+        messageId: dupMessageId,
+        type: "WagerTransactionRequested",
+        occurredAt: new Date().toISOString(),
+        data: {
+          providerId: "provider-a",
+          externalTransactionId: firstExtId,
+          idempotencyKey: `provider-a:${firstExtId}`,
+          playerId,
+          walletId: wallet.id,
+          roundId: "round-dup-hash-1",
+          gameId: "fortune-chimp",
+          kind: "BET",
+          money: { amount: "20.00", currency: "BRL" },
+        },
+      }),
+    });
+
+    while ((await consumer.pollOnce({ maxMessages: 10, waitTimeSeconds: 0 })) > 0) {
+      // drain original message
+    }
+
+    // 2. Mutated replay with the SAME messageId but different amount, externalTransactionId and idempotencyKey
+    await sqs.sendFifoMessage({
+      queueUrl: commandsUrl,
+      messageGroupId: wallet.id,
+      messageDeduplicationId: `dedup-mutated-${randomUUID()}`,
+      body: JSON.stringify({
+        messageId: dupMessageId,
+        type: "WagerTransactionRequested",
+        occurredAt: new Date().toISOString(),
+        data: {
+          providerId: "provider-a",
+          externalTransactionId: secondExtId,
+          idempotencyKey: `provider-a:${secondExtId}`,
+          playerId,
+          walletId: wallet.id,
+          roundId: "round-dup-hash-1",
+          gameId: "fortune-chimp",
+          kind: "BET",
+          money: { amount: "35.00", currency: "BRL" },
+        },
+      }),
+    });
+
+    const handled = await consumer.pollOnce({ maxMessages: 10, waitTimeSeconds: 1 });
+    expect(handled).toBe(1);
+
+    // Wallet balance must remain 80.00 BRL (only the first BET applied)
+    const rec = await reconcileWallet.execute(wallet.id);
+    expect(rec.consistent).toBe(true);
+    expect(rec.storedBalance).toEqual({ amount: "80.00", currency: "BRL" });
+    expect(rec.checkedEntries).toBe(2); // OPENING + 1 BET
+
+    // Mutated duplicate must be routed to DLQ with IDEMPOTENCY_CONFLICT
+    const dlqMessages = await sqs.receiveMessages({
+      queueUrl: dlqUrl,
+      maxMessages: 10,
+      waitTimeSeconds: 1,
+    });
+    const conflictMsg = dlqMessages.find((m) => m.Body?.includes(dupMessageId));
+    expect(conflictMsg).toBeDefined();
+    expect(conflictMsg?.MessageAttributes?.dlqReason?.StringValue).toBe("IDEMPOTENCY_CONFLICT");
+
+    if (conflictMsg?.ReceiptHandle) {
+      await sqs.deleteMessage(dlqUrl, conflictMsg.ReceiptHandle);
+    }
+  });
+
+  it("continues processing remaining batch messages if routeToDlq fails transiently", async () => {
+    const commandsUrl = await sqs.resolveQueueUrl(commandsQueueName);
+    const dlqUrl = await sqs.resolveQueueUrl(dlqName);
+
+    const playerId = `sqs-dlq-fail-player-${randomUUID()}`;
+    const wallet = await openWallet.execute({
+      playerId,
+      initialBalance: { amount: "100.00", currency: "BRL" },
+      correlationId: "corr-sqs-dlq-fail-open",
+    });
+
+    const validExtId = `ext-after-dlq-fail-${randomUUID()}`;
+
+    // Enqueue 1st message: poison JSON that will trigger routeToDlq
+    await sqs.sendFifoMessage({
+      queueUrl: commandsUrl,
+      messageGroupId: `poison-dlq-fail-${randomUUID()}`,
+      messageDeduplicationId: `dedup-poison-dlq-fail-${randomUUID()}`,
+      body: "{broken-json-dlq-failure",
+    });
+
+    // Enqueue 2nd message: valid BET in a separate message group so both arrive in one batch
+    await sqs.sendFifoMessage({
+      queueUrl: commandsUrl,
+      messageGroupId: wallet.id,
+      messageDeduplicationId: `dedup-valid-after-dlq-fail-${randomUUID()}`,
+      body: JSON.stringify({
+        messageId: `msg-valid-after-dlq-fail-${randomUUID()}`,
+        type: "WagerTransactionRequested",
+        occurredAt: new Date().toISOString(),
+        data: {
+          providerId: "provider-a",
+          externalTransactionId: validExtId,
+          idempotencyKey: `provider-a:${validExtId}`,
+          playerId,
+          walletId: wallet.id,
+          roundId: "round-dlq-fail-1",
+          gameId: "fortune-chimp",
+          kind: "BET",
+          money: { amount: "25.00", currency: "BRL" },
+        },
+      }),
+    });
+
+    // Inject transient failure into SQS sendFifoMessage when targeting the DLQ
+    const originalSendFifo = sqs.sendFifoMessage.bind(sqs);
+    let dlqFailureCount = 0;
+    sqs.sendFifoMessage = async (params) => {
+      if (params.queueUrl === dlqUrl) {
+        dlqFailureCount += 1;
+        throw new Error("Simulated transient SQS DLQ outage");
+      }
+      return originalSendFifo(params);
+    };
+
+    try {
+      const handled = await consumer.pollOnce({ maxMessages: 10, waitTimeSeconds: 1 });
+      expect(handled).toBe(2);
+      expect(dlqFailureCount).toBe(1);
+    } finally {
+      sqs.sendFifoMessage = originalSendFifo;
+    }
+
+    // The 2nd message in the batch must have been processed normally (100.00 - 25.00 = 75.00 BRL)
+    const rec = await reconcileWallet.execute(wallet.id);
+    expect(rec.consistent).toBe(true);
+    expect(rec.storedBalance).toEqual({ amount: "75.00", currency: "BRL" });
+    expect(rec.checkedEntries).toBe(2); // OPENING + 1 BET
   });
 
   describe("Outbox strict per-wallet FIFO lanes and max-attempts quarantine", () => {
