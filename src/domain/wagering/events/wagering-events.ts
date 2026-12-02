@@ -137,6 +137,48 @@ export class WagerTransactionRejected extends IntegrationEvent<WagerTransactionR
   }
 }
 
+export interface WagerTransactionFailedData {
+  transactionId: string;
+  providerId: string;
+  externalTransactionId: string;
+  walletId: string;
+  playerId: string;
+  roundId: string;
+  kind: WagerTransactionKind;
+  money: MoneyProps;
+  failureCode: FailureCode;
+}
+
+/**
+ * Emitido quando uma transação termina em `FAILED`: falha permanente fora das regras de
+ * negócio, sem efeito em saldo nem ledger (§6.3, §11).
+ */
+export class WagerTransactionFailed extends IntegrationEvent<WagerTransactionFailedData> {
+  public readonly eventType = "WagerTransactionFailed";
+  public readonly version = 1;
+
+  public static from(tx: WagerTransaction, ctx: EventContext): WagerTransactionFailed {
+    return new WagerTransactionFailed({
+      eventId: ctx.eventId,
+      aggregateId: tx.walletId,
+      correlationId: ctx.correlationId,
+      causationId: ctx.causationId,
+      occurredAt: ctx.occurredAt ?? tx.processedAt ?? new Date(),
+      data: {
+        transactionId: tx.id,
+        providerId: tx.providerId,
+        externalTransactionId: tx.externalTransactionId,
+        walletId: tx.walletId,
+        playerId: tx.playerId,
+        roundId: tx.roundId,
+        kind: tx.kind,
+        money: tx.money.toJSON(),
+        failureCode: tx.failureCode ?? FailureCode.PermanentInfrastructureFailure,
+      },
+    });
+  }
+}
+
 export interface WagerTransactionPendingReferenceData {
   transactionId: string;
   providerId: string;

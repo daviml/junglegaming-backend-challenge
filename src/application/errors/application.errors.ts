@@ -50,3 +50,18 @@ export class UniqueConstraintViolationError extends Error {
     this.constraint = options?.constraint;
   }
 }
+
+/**
+ * Falha transitória de banco (lock, timeout, indisponibilidade), segura para repetir com a
+ * mesma `Idempotency-Key`. Traduzida pelo `UnitOfWorkPort`; vira `503` no HTTP e backoff
+ * nos workers.
+ */
+export class TransientDatabaseError extends Error {
+  public readonly sqlState?: string;
+
+  public constructor(message: string, sqlState?: string) {
+    super(message);
+    this.name = "TransientDatabaseError";
+    this.sqlState = sqlState;
+  }
+}

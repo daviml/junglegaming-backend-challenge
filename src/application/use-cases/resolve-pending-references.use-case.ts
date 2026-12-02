@@ -1,9 +1,11 @@
 import {
   FailureCode,
   OutboxMessage,
+  WagerTransactionFailed,
   WagerTransactionRejected,
   WagerTransactionStatus,
 } from "../../domain";
+import { TransientDatabaseError } from "../errors/application.errors";
 import {
   ClockPort,
   IdGeneratorPort,
@@ -29,6 +31,13 @@ export interface ResolvePendingReferencesResult {
 
 const BASE_RETRY_DELAY_MS = 2_000;
 const MAX_RETRY_DELAY_MS = 300_000;
+
+/** Backoff exponencial com teto e jitter limitado a 10% do atraso. */
+function nextRetryAt(now: Date, attempt: number): Date {
+  const rawDelay = Math.min(MAX_RETRY_DELAY_MS, BASE_RETRY_DELAY_MS * Math.pow(2, attempt - 1));
+  const jitter = Math.floor(rawDelay * 0.1 * Math.random());
+  return new Date(now.getTime() + rawDelay + jitter);
+}
 
 /**
  * Reprocessa transações `PENDING_REFERENCE` (operações entregues fora de ordem antes
@@ -126,13 +135,7 @@ export class ResolvePendingReferencesUseCase {
               return;
             }
 
-            // Schedule exponential backoff with 10% deterministic/bounded jitter
-            const rawDelay = Math.min(
-              MAX_RETRY_DELAY_MS,
-              BASE_RETRY_DELAY_MS * Math.pow(2, nextAttempts - 1),
-            );
-            const jitter = Math.floor(rawDelay * 0.1 * Math.random());
-            const nextAttemptAt = new Date(now.getTime() + rawDelay + jitter);
+            const nextAttemptAt = nextRetryAt(now, nextAttempts);
 
             await ctx.transactions.schedulePendingReferenceRetry({
               transactionId: freshTx.id,
@@ -214,20 +217,40 @@ export class ResolvePendingReferencesUseCase {
           });
         });
       } catch (err: unknown) {
-        // Isola a falha: o candidato fica sob o lease atual e volta a ser elegível quando ele
-        // expirar, sem abortar o restante do lote (ex.: `lock_timeout` numa carteira disputada).
         failed += 1;
-        this.observability.recordRetry({
-          component: "pending_reference_worker",
-          reason: "candidate_processing_error",
-        });
-        this.observability.error("Failed to resolve pending reference candidate", {
-          correlationId,
+
+        if (err instanceof TransientDatabaseError) {
+          // Falha transitória (ex.: `lock_timeout` numa carteira disputada): o candidato fica
+          // sob o lease atual e volta a ser elegível quando ele expirar, sem contar tentativa
+          // e sem abortar o restante do lote.
+          this.observability.recordRetry({
+            component: "pending_reference_worker",
+            reason: "candidate_processing_error",
+          });
+          this.observability.error("Failed to resolve pending reference candidate", {
+            correlationId,
+            transactionId: txId,
+            walletId: candidate.transaction.walletId,
+            providerId: candidate.transaction.providerId,
+            error: err instanceof Error ? err.message : String(err),
+            channel: "worker",
+          });
+          continue;
+        }
+
+        // Falha não transitória (ex.: `WALLET_BALANCE_OVERFLOW` ao aplicar as regras): repetir
+        // sem limite prenderia o candidato para sempre. Conta a tentativa com o mesmo backoff
+        // e, ao esgotar tentativas ou TTL, encerra em `FAILED(PERMANENT_INFRASTRUCTURE_FAILURE)`.
+        await this.recordNonTransientFailure({
+          candidateRetryAttempts: candidate.retryAttempts,
           transactionId: txId,
           walletId: candidate.transaction.walletId,
           providerId: candidate.transaction.providerId,
-          error: err instanceof Error ? err.message : String(err),
-          channel: "worker",
+          correlationId,
+          now,
+          options,
+          startedAt,
+          error: err,
         });
       }
     }
@@ -239,5 +262,104 @@ export class ResolvePendingReferencesUseCase {
       rescheduled,
       failed,
     };
+  }
+
+  /**
+   * Registra, em transação própria, uma falha não transitória de um candidato: reagenda com
+   * backoff enquanto houver tentativas e TTL, ou encerra a transação em `FAILED` com evento
+   * na Outbox. Não toca saldo nem ledger. Se esta própria escrita falhar, o candidato
+   * continua sob o lease atual e volta a ser elegível quando ele expirar.
+   */
+  private async recordNonTransientFailure(params: {
+    candidateRetryAttempts: number;
+    transactionId: string;
+    walletId: string;
+    providerId: string;
+    correlationId: string;
+    now: Date;
+    options: ResolvePendingReferencesOptions;
+    startedAt: number;
+    error: unknown;
+  }): Promise<void> {
+    const { transactionId, correlationId, now, options } = params;
+    const errorMessage = params.error instanceof Error ? params.error.message : String(params.error);
+    const baseBindings = {
+      correlationId,
+      transactionId,
+      walletId: params.walletId,
+      providerId: params.providerId,
+      channel: "worker",
+    };
+
+    try {
+      await this.unitOfWork.runInTransaction(async (ctx) => {
+        // Mesmo lock de carteira dos demais escritores: mantém a ordem dos eventos na Outbox.
+        await ctx.wallets.findByIdForUpdate(params.walletId);
+        const freshTx = await ctx.transactions.findById(transactionId);
+        if (!freshTx || freshTx.status !== WagerTransactionStatus.PendingReference) {
+          return;
+        }
+
+        const nextAttempts = params.candidateRetryAttempts + 1;
+        const ageSeconds = (now.getTime() - freshTx.createdAt.getTime()) / 1_000;
+
+        if (nextAttempts >= options.maxAttempts || ageSeconds >= options.ttlSeconds) {
+          freshTx.fail(FailureCode.PermanentInfrastructureFailure, now);
+          await ctx.transactions.save(freshTx);
+
+          const failedEvent = WagerTransactionFailed.from(freshTx, {
+            eventId: this.idGenerator.newId(),
+            correlationId,
+            occurredAt: now,
+          });
+          await ctx.outbox.insertMany([OutboxMessage.enqueue(failedEvent)]);
+          await ctx.transactions.nudgePendingDependents(
+            freshTx.providerId,
+            freshTx.externalTransactionId,
+            now,
+          );
+
+          this.observability.recordTransaction({
+            kind: freshTx.kind,
+            status: freshTx.status,
+            channel: "worker",
+            durationSeconds: (performance.now() - params.startedAt) / 1_000,
+          });
+          this.observability.error("Pending reference transaction failed permanently", {
+            ...baseBindings,
+            externalTransactionId: freshTx.externalTransactionId,
+            kind: freshTx.kind,
+            status: freshTx.status,
+            failureCode: FailureCode.PermanentInfrastructureFailure,
+            retryAttempts: nextAttempts,
+            error: errorMessage,
+          });
+          return;
+        }
+
+        const nextAttemptAt = nextRetryAt(now, nextAttempts);
+        await ctx.transactions.schedulePendingReferenceRetry({
+          transactionId: freshTx.id,
+          retryAttempts: nextAttempts,
+          nextAttemptAt,
+        });
+        this.observability.recordRetry({
+          component: "pending_reference_worker",
+          reason: "candidate_non_transient_error",
+        });
+        this.observability.error("Failed to resolve pending reference candidate", {
+          ...baseBindings,
+          retryAttempts: nextAttempts,
+          nextAttemptAt: nextAttemptAt.toISOString(),
+          error: errorMessage,
+        });
+      });
+    } catch (recordErr: unknown) {
+      this.observability.error("Failed to record pending reference candidate failure", {
+        ...baseBindings,
+        error: errorMessage,
+        recordError: recordErr instanceof Error ? recordErr.message : String(recordErr),
+      });
+    }
   }
 }

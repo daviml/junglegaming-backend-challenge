@@ -286,7 +286,7 @@ Consulte [`.env.example`](./.env.example) para a lista completa. Principais par�
 | `OUTBOX_LEASE_SECONDS` | `30` | Duração do lease de um lote reivindicado pelo publisher da Outbox (não é renovado) |
 | `OUTBOX_MAX_ATTEMPTS` | `15` | Tentativas de publicação antes de a carteira entrar em quarentena na Outbox |
 | `PENDING_REF_LEASE_SECONDS` | `15` | Lease de cada `PENDING_REFERENCE` reivindicada pelo worker |
-| `PENDING_REF_MAX_ATTEMPTS` | `10` | Tentativas antes de rejeitar com `REFERENCE_NOT_FOUND` |
+| `PENDING_REF_MAX_ATTEMPTS` | `10` | Tentativas antes de rejeitar com `REFERENCE_NOT_FOUND` (ou encerrar em `FAILED` se o erro for não transitório) |
 | `PENDING_REF_TTL_SECONDS` | `1800` | Idade máxima de uma `PENDING_REFERENCE` antes de expirar |
 | `AUTH_MODE` | `noop` | `jwks` (validação OIDC externa via JWKS; exige `AUTH_JWKS_URI`, `AUTH_ISSUER` e `AUTH_AUDIENCE` em processos com papel `api`) ou `noop` (atalho explícito de dev/teste; em `NODE_ENV=production` requer `ALLOW_INSECURE_NOOP_AUTH=true`) |
 | `ALLOW_INSECURE_NOOP_AUTH` | `false` | Opt-in explícito para permitir `AUTH_MODE=noop` com `NODE_ENV=production` (usado apenas no demo em containers) |

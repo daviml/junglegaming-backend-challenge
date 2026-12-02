@@ -1,6 +1,9 @@
 import { Injectable } from "@nestjs/common";
 import { TransactionContext } from "@mikro-orm/core";
-import { UniqueConstraintViolationError } from "../../application/errors/application.errors";
+import {
+  TransientDatabaseError,
+  UniqueConstraintViolationError,
+} from "../../application/errors/application.errors";
 import {
   TransactionalContext,
   TransactionOptions,
@@ -77,15 +80,7 @@ const MAX_CAUSE_DEPTH = 5;
 
 const PG_UNIQUE_VIOLATION = "23505";
 
-export class TransientDatabaseError extends Error {
-  public readonly sqlState?: string;
-
-  public constructor(message: string, sqlState?: string) {
-    super(message);
-    this.name = "TransientDatabaseError";
-    this.sqlState = sqlState;
-  }
-}
+export { TransientDatabaseError };
 
 export function extractPgSqlState(err: unknown): string | undefined {
   if (typeof err === "object" && err !== null) {

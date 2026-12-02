@@ -6,6 +6,7 @@ import {
   WagerTransactionStatus,
   Wallet,
 } from "../../src/domain";
+import { TransientDatabaseError } from "../../src/application/errors/application.errors";
 import type {
   ObservabilityPort,
   TransactionalContext,
@@ -32,9 +33,10 @@ describe("ResolvePendingReferencesUseCase — per-candidate failure isolation", 
         wallets: {
           findByIdForUpdate: async () => {
             if (walletId === "wallet-locked") {
-              throw Object.assign(new Error("canceling statement due to lock timeout"), {
-                code: "55P03",
-              });
+              throw new TransientDatabaseError(
+                "canceling statement due to lock timeout",
+                "55P03",
+              );
             }
             return { id: walletId };
           },
@@ -203,5 +205,141 @@ describe("ResolvePendingReferencesUseCase — worker logs carry correlationId", 
       });
     }
     expect(infos[1]!.bindings).toMatchObject({ status: "REJECTED", failureCode: "REFERENCE_NOT_FOUND" });
+  });
+});
+
+describe("ResolvePendingReferencesUseCase — non-transient candidate failures", () => {
+  it("counts attempts with backoff and terminates as FAILED once maxAttempts is reached, while the rest of the batch proceeds", async () => {
+    const now = new Date("2026-12-02T12:00:00.000Z");
+    const pendingTx = (id: string) => {
+      const tx = WagerTransaction.create({
+        id,
+        providerId: "provider-a",
+        externalTransactionId: `win:${id}`,
+        idempotencyKey: `win:${id}`,
+        payloadHash: "sha256:win",
+        walletId: `wallet-${id}`,
+        playerId: "player-1",
+        roundId: "round-1",
+        gameId: "game-1",
+        kind: WagerTransactionKind.Win,
+        money: Money.from({ amount: "10.00", currency: "BRL" }),
+        referenceExternalTransactionId: `bet:${id}`,
+        createdAt: now,
+      });
+      tx.markPendingReference();
+      return tx;
+    };
+
+    const txs = new Map([
+      ["tx-first-failure", pendingTx("tx-first-failure")],
+      ["tx-last-attempt", pendingTx("tx-last-attempt")],
+      ["tx-ok", pendingTx("tx-ok")],
+    ]);
+    const attempts = new Map([
+      ["tx-first-failure", 0],
+      ["tx-last-attempt", 2],
+      ["tx-ok", 0],
+    ]);
+
+    const scheduled: Array<{ transactionId: string; retryAttempts: number }> = [];
+    const saved: Array<{ id: string; status: string; failureCode?: string }> = [];
+    const outbox: Array<{ eventType: string; aggregateId: string }> = [];
+    const retries: string[] = [];
+    const ledgerInserts: unknown[] = [];
+
+    const ctx = {
+      wallets: {
+        findByIdForUpdate: async (walletId: string) =>
+          Wallet.open({
+            id: walletId,
+            playerId: "player-1",
+            initialBalance: Money.from({ amount: "50.00", currency: "BRL" }),
+          }),
+        save: async () => {},
+      },
+      transactions: {
+        findById: async (id: string) => txs.get(id),
+        findByProviderAndExternalId: async (_providerId: string, externalId: string) => {
+          if (externalId !== "bet:tx-ok") {
+            throw new Error("unexpected invariant violation");
+          }
+          return null;
+        },
+        schedulePendingReferenceRetry: async (params: {
+          transactionId: string;
+          retryAttempts: number;
+        }) => {
+          scheduled.push({ transactionId: params.transactionId, retryAttempts: params.retryAttempts });
+        },
+        save: async (tx: WagerTransaction) => {
+          saved.push({ id: tx.id, status: tx.status, failureCode: tx.failureCode });
+        },
+        nudgePendingDependents: async () => 0,
+      },
+      ledger: { insert: async (entry: unknown) => ledgerInserts.push(entry) },
+      outbox: {
+        insertMany: async (msgs: Array<{ eventType: string; aggregateId: string }>) => {
+          outbox.push(...msgs.map((m) => ({ eventType: m.eventType, aggregateId: m.aggregateId })));
+        },
+      },
+    } as unknown as TransactionalContext;
+
+    let call = 0;
+    const unitOfWork = {
+      runInTransaction: async <T>(work: (c: TransactionalContext) => Promise<T>): Promise<T> => {
+        call += 1;
+        if (call === 1) {
+          return [...txs.values()].map((tx) => ({
+            transaction: tx,
+            retryAttempts: attempts.get(tx.id)!,
+          })) as T;
+        }
+        return work(ctx);
+      },
+    } as unknown as UnitOfWorkPort;
+
+    const observability = {
+      recordTransaction: () => {},
+      recordRetry: (p: { reason: string }) => retries.push(p.reason),
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    } as unknown as ObservabilityPort;
+
+    const useCase = new ResolvePendingReferencesUseCase(
+      unitOfWork,
+      { newId: () => "evt-1" },
+      { now: () => now },
+      observability,
+    );
+
+    const result = await useCase.executeBatch({
+      batchSize: 10,
+      leaseSeconds: 15,
+      maxAttempts: 3,
+      ttlSeconds: 3_600,
+    });
+
+    expect(result).toEqual({
+      claimed: 3,
+      resolvedProcessed: 0,
+      resolvedRejected: 0,
+      rescheduled: 1,
+      failed: 2,
+    });
+    expect(scheduled).toEqual([
+      { transactionId: "tx-first-failure", retryAttempts: 1 },
+      { transactionId: "tx-ok", retryAttempts: 1 },
+    ]);
+    expect(saved).toEqual([
+      { id: "tx-last-attempt", status: "FAILED", failureCode: "PERMANENT_INFRASTRUCTURE_FAILURE" },
+    ]);
+    expect(outbox).toEqual([
+      { eventType: "WagerTransactionFailed", aggregateId: "wallet-tx-last-attempt" },
+    ]);
+    expect(ledgerInserts).toHaveLength(0);
+    expect(retries).toContain("candidate_non_transient_error");
+    expect(txs.get("tx-first-failure")!.status).toBe(WagerTransactionStatus.PendingReference);
   });
 });

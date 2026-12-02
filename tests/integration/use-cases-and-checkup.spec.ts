@@ -674,4 +674,161 @@ describe("Application Use Cases, Idempotency, Pending References & Checkup (Real
       await em.execute(`DELETE FROM outbox_messages WHERE id = ?`, [quarantinedEventId]);
     }
   });
+
+  // Fica por último no arquivo: grava uma linha FAILED imutável, e o teste de checkup acima
+  // exige `failedCount: 0` no banco inteiro.
+  it("terminates a PENDING_REFERENCE candidate that keeps failing with a non-transient error as FAILED, without touching balance/ledger or blocking the batch", async () => {
+    const db = app.get(DatabaseService);
+    const em = db.getOrm().em.fork();
+
+    // Carteira no teto de NUMERIC(20,2): o WIN pendente estoura o saldo ao ser aplicado.
+    const playerId = `player-overflow-${randomUUID()}`;
+    const wallet = await openWallet.execute({
+      playerId,
+      initialBalance: { amount: "999999999999999999.99", currency: "BRL" },
+      correlationId: "corr-overflow-open",
+    });
+    const betExtId = `overflow-bet-${randomUUID()}`;
+    const winExtId = `overflow-win-${randomUUID()}`;
+
+    const pendingWin = await processWager.execute({
+      idempotencyKey: `provider-a:${winExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: winExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-overflow",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Win,
+      money: { amount: "10.00", currency: "BRL" },
+      referenceExternalTransactionId: betExtId,
+      correlationId: "corr-overflow-win",
+      channel: "http",
+    });
+    expect(pendingWin.status).toBe(WagerTransactionStatus.PendingReference);
+
+    const bet = await processWager.execute({
+      idempotencyKey: `provider-a:${betExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: betExtId,
+      playerId,
+      walletId: wallet.id,
+      roundId: "round-overflow",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Bet,
+      money: { amount: "1.00", currency: "BRL" },
+      correlationId: "corr-overflow-bet",
+      channel: "http",
+    });
+    expect(bet.status).toBe(WagerTransactionStatus.Processed);
+    const balanceAfterBet = { amount: "999999999999999998.99", currency: "BRL" };
+
+    const retryState = async (txId: string) => {
+      const rows = await em.execute<Array<{ status: string; retry_attempts: number }>>(
+        `SELECT status, retry_attempts FROM wager_transactions WHERE id = ?`,
+        [txId],
+      );
+      return rows[0];
+    };
+
+    // 1ª passada: a falha conta tentativa e reagenda com backoff, sem virar terminal.
+    await resolvePending.executeBatch({
+      batchSize: 50,
+      leaseSeconds: 30,
+      maxAttempts: 2,
+      ttlSeconds: 1800,
+    });
+    expect(await retryState(pendingWin.transactionId)).toEqual({
+      status: WagerTransactionStatus.PendingReference,
+      retry_attempts: 1,
+    });
+
+    // Candidato saudável no mesmo lote da 2ª passada: ROLLBACK que chegou antes da BET.
+    const healthyPlayer = `player-healthy-${randomUUID()}`;
+    const healthyWallet = await openWallet.execute({
+      playerId: healthyPlayer,
+      initialBalance: { amount: "100.00", currency: "BRL" },
+      correlationId: "corr-healthy-open",
+    });
+    const healthyBetExtId = `healthy-bet-${randomUUID()}`;
+    const healthyRbExtId = `healthy-rb-${randomUUID()}`;
+    const healthyRb = await processWager.execute({
+      idempotencyKey: `provider-a:${healthyRbExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: healthyRbExtId,
+      playerId: healthyPlayer,
+      walletId: healthyWallet.id,
+      roundId: "round-healthy",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Rollback,
+      money: { amount: "30.00", currency: "BRL" },
+      referenceExternalTransactionId: healthyBetExtId,
+      correlationId: "corr-healthy-rb",
+      channel: "http",
+    });
+    expect(healthyRb.status).toBe(WagerTransactionStatus.PendingReference);
+    await processWager.execute({
+      idempotencyKey: `provider-a:${healthyBetExtId}`,
+      providerId: "provider-a",
+      externalTransactionId: healthyBetExtId,
+      playerId: healthyPlayer,
+      walletId: healthyWallet.id,
+      roundId: "round-healthy",
+      gameId: "fortune-chimp",
+      kind: WagerTransactionKind.Bet,
+      money: { amount: "30.00", currency: "BRL" },
+      correlationId: "corr-healthy-bet",
+      channel: "http",
+    });
+
+    // Antecipa o backoff do candidato que falha para ele entrar no mesmo lote.
+    await em.execute(
+      `UPDATE wager_transactions SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = ?`,
+      [pendingWin.transactionId],
+    );
+
+    // 2ª passada: tentativas esgotadas -> FAILED(PERMANENT_INFRASTRUCTURE_FAILURE).
+    const secondRun = await resolvePending.executeBatch({
+      batchSize: 50,
+      leaseSeconds: 30,
+      maxAttempts: 2,
+      ttlSeconds: 1800,
+    });
+    expect(secondRun.failed).toBeGreaterThanOrEqual(1);
+    expect(secondRun.resolvedProcessed).toBeGreaterThanOrEqual(1);
+
+    const failedWin = await getTx.getById(pendingWin.transactionId);
+    expect(failedWin.status).toBe(WagerTransactionStatus.Failed);
+    expect(failedWin.failureCode).toBe(FailureCode.PermanentInfrastructureFailure);
+
+    const failedEvents = await em.execute<Array<{ event_type: string }>>(
+      `SELECT event_type FROM outbox_messages
+        WHERE aggregate_id = ? AND payload->'data'->>'transactionId' = ?`,
+      [wallet.id, pendingWin.transactionId],
+    );
+    expect(failedEvents.map((e) => e.event_type)).toContain("WagerTransactionFailed");
+
+    // Saldo e ledger intactos: apenas OPENING + BET.
+    const overflowRec = await reconcileWallet.execute(wallet.id);
+    expect(overflowRec.consistent).toBe(true);
+    expect(overflowRec.storedBalance).toEqual(balanceAfterBet);
+    expect(overflowRec.checkedEntries).toBe(2);
+
+    // O restante do lote seguiu normalmente.
+    const resolvedHealthy = await getTx.getById(healthyRb.transactionId);
+    expect(resolvedHealthy.status).toBe(WagerTransactionStatus.Processed);
+    const healthyRec = await reconcileWallet.execute(healthyWallet.id);
+    expect(healthyRec.storedBalance).toEqual({ amount: "100.00", currency: "BRL" });
+
+    // Terminal: novas passadas não voltam a reivindicá-lo.
+    await resolvePending.executeBatch({
+      batchSize: 50,
+      leaseSeconds: 30,
+      maxAttempts: 2,
+      ttlSeconds: 1800,
+    });
+    expect((await getTx.getById(pendingWin.transactionId)).status).toBe(
+      WagerTransactionStatus.Failed,
+    );
+  });
 });
