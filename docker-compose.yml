@@ -81,6 +81,7 @@ services:
       SQS_EVENTS_QUEUE_NAME: wagering-events.fifo
       AUTH_MODE: noop
       ALLOW_INSECURE_NOOP_AUTH: "true"
+      SWAGGER_ENABLED: "true"
     depends_on:
       postgres:
         condition: service_healthy
@@ -113,6 +114,7 @@ services:
       SQS_EVENTS_QUEUE_NAME: wagering-events.fifo
       AUTH_MODE: noop
       ALLOW_INSECURE_NOOP_AUTH: "true"
+      SWAGGER_ENABLED: "true"
 
   app-3:
     <<: *app-template
@@ -133,6 +135,7 @@ services:
       SQS_EVENTS_QUEUE_NAME: wagering-events.fifo
       AUTH_MODE: noop
       ALLOW_INSECURE_NOOP_AUTH: "true"
+      SWAGGER_ENABLED: "true"
 
   nginx:
     image: nginx:1.27-alpine

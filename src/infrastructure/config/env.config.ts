@@ -44,12 +44,15 @@ const EnvSchema = z.object({
   AUTH_ISSUER: z.string().min(1).optional(),
   AUTH_AUDIENCE: z.string().min(1).optional(),
   ALLOW_INSECURE_NOOP_AUTH: z.enum(["true", "false"]).default("false"),
+
+  SWAGGER_ENABLED: z.enum(["true", "false"]).optional(),
 });
 
 export type AppEnv = z.infer<typeof EnvSchema> & {
   rolesSet: ReadonlySet<string>;
   supportedCurrenciesSet: ReadonlySet<string>;
   workersAutoStart: boolean;
+  swaggerEnabled: boolean;
 };
 
 let cachedEnv: AppEnv | undefined;
@@ -116,11 +119,18 @@ export function loadAppEnv(raw: NodeJS.ProcessEnv = process.env): AppEnv {
       ? parsed.WORKERS_AUTO_START === "true"
       : parsed.NODE_ENV !== "test";
 
+  // Swagger UI/OpenAPI ligado por padrão fora de produção; em produção só com opt-in explícito.
+  const swaggerEnabled =
+    parsed.SWAGGER_ENABLED !== undefined
+      ? parsed.SWAGGER_ENABLED === "true"
+      : parsed.NODE_ENV !== "production";
+
   const env: AppEnv = {
     ...parsed,
     rolesSet,
     supportedCurrenciesSet: new Set(currencies),
     workersAutoStart,
+    swaggerEnabled,
   };
 
   if (raw === process.env) {

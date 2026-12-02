@@ -66,3 +66,30 @@ describe("loadAppEnv — authentication guards scoped to the api role", () => {
     ).toThrow(/DATABASE_URL must be explicitly provided/);
   });
 });
+
+describe("loadAppEnv — SWAGGER_ENABLED", () => {
+  it("enables OpenAPI docs by default outside production", () => {
+    expect(loadAppEnv({ NODE_ENV: "development" }).swaggerEnabled).toBe(true);
+    expect(loadAppEnv({ NODE_ENV: "test" }).swaggerEnabled).toBe(true);
+  });
+
+  it("disables OpenAPI docs by default in production", () => {
+    expect(
+      loadAppEnv({ ...PRODUCTION_BASE, AUTH_MODE: "noop", APP_ROLES: "migrator" }).swaggerEnabled,
+    ).toBe(false);
+  });
+
+  it("honors an explicit SWAGGER_ENABLED override in both directions", () => {
+    expect(
+      loadAppEnv({
+        ...PRODUCTION_BASE,
+        AUTH_MODE: "noop",
+        APP_ROLES: "migrator",
+        SWAGGER_ENABLED: "true",
+      }).swaggerEnabled,
+    ).toBe(true);
+    expect(
+      loadAppEnv({ NODE_ENV: "development", SWAGGER_ENABLED: "false" }).swaggerEnabled,
+    ).toBe(false);
+  });
+});

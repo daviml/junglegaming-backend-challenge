@@ -5,6 +5,7 @@ import { loadAppEnv } from "./infrastructure/config/env.config";
 import { SqsService } from "./infrastructure/messaging/sqs.service";
 import { StructuredLogger } from "./infrastructure/observability/structured-logger.service";
 import { DatabaseService } from "./infrastructure/persistence/database.service";
+import { setupOpenApiDocs } from "./presentation/http/openapi/openapi.setup";
 
 async function bootstrap(): Promise<void> {
   const env = loadAppEnv();
@@ -19,6 +20,9 @@ async function bootstrap(): Promise<void> {
   const app = await createHttpApplication(logger);
 
   if (env.rolesSet.has("api")) {
+    if (env.swaggerEnabled) {
+      setupOpenApiDocs(app);
+    }
     await app.listen(env.PORT, "0.0.0.0");
     const httpServer = app.getHttpServer() as { closeIdleConnections?: () => void };
     const releaseIdleOnSignal = () => {
@@ -31,6 +35,7 @@ async function bootstrap(): Promise<void> {
       port: env.PORT,
       roles: Array.from(env.rolesSet),
       authMode: env.AUTH_MODE,
+      openApiDocs: env.swaggerEnabled ? "/docs" : "disabled",
     });
   } else {
     await app.init();

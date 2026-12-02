@@ -130,6 +130,15 @@ Todos os testes de integração e concorrência executam contra **PostgreSQL e S
 
 Assumindo `BASE_URL=http://localhost:8080` (via Docker Compose) ou `http://localhost:3000` (local):
 
+### 5.0 Documentação Interativa (Swagger / OpenAPI 3)
+
+Todas as rotas, DTOs, headers (`Idempotency-Key`, `X-Correlation-Id`, `Idempotent-Replayed`), autenticação Bearer e códigos de erro estão descritos em OpenAPI 3:
+
+- **Swagger UI:** <http://localhost:8080/docs>
+- **Schema JSON:** <http://localhost:8080/docs-json> (YAML em `/docs-yaml`)
+
+Use o botão **Authorize** com `backoffice` ou `provider:provider-a` (modo `noop`) ou com um JWT real (modo `jwks`). A documentação é pública, mas as chamadas *Try it out* passam pela mesma autenticação e RBAC de qualquer cliente. Ligada por padrão fora de produção; em `NODE_ENV=production` só com `SWAGGER_ENABLED=true` (já definido no `docker-compose.yml` para o demo). O teste `tests/architecture/openapi-contract.spec.ts` garante que toda rota real está documentada com seus status.
+
 ### 5.1 Criar uma Carteira (`POST /wallets`)
 Quando `initialBalance > 0`, cria atomicamente uma transação interna `OPENING` e o respectivo lançamento `CREDIT` no ledger:
 
@@ -247,7 +256,7 @@ Formato esperado na fila `wager-transactions.fifo`:
 │   │   └── messaging/             # InboxMessage e OutboxMessage
 │   ├── application/               # Use cases e portas hexagonais (interfaces puras)
 │   ├── infrastructure/            # Adaptadores: MikroORM/PostgreSQL, SQS, Auth JWKS, Pino, Prometheus
-│   └── presentation/              # Controllers HTTP, AuthGuard global, filtros e middlewares
+│   └── presentation/              # Controllers HTTP, AuthGuard global, filtros, middlewares e OpenAPI
 ├── tests/
 │   ├── unit/                      # Testes unitários do domínio
 │   ├── architecture/              # Testes automatizados de fronteiras e segurança de rotas
@@ -283,6 +292,7 @@ Consulte [`.env.example`](./.env.example) para a lista completa. Principais par�
 | `ALLOW_INSECURE_NOOP_AUTH` | `false` | Opt-in explícito para permitir `AUTH_MODE=noop` com `NODE_ENV=production` (usado apenas no demo em containers) |
 | `WORKER_HEALTH_PORT` | *(opcional)* | Porta HTTP mínima (`/health/live`, `/health/ready`) para instâncias dedicadas de workers sem `api` em `APP_ROLES` |
 | `SUPPORTED_CURRENCIES` | `BRL,USD,EUR` | Lista ISO-4217 habilitada |
+| `SWAGGER_ENABLED` | `true` fora de produção, `false` com `NODE_ENV=production` | Expõe Swagger UI em `/docs` e o schema OpenAPI em `/docs-json` (somente em processos com papel `api`) |
 
 ### Operação: liberar uma carteira em quarentena na Outbox
 
