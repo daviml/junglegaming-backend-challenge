@@ -687,6 +687,20 @@ export class ProcessWagerTransactionUseCase {
       durationSeconds: elapsedSeconds,
     });
 
+    this.observability.info("Wager transaction handled", {
+      transactionId: result.transactionId,
+      externalTransactionId: input.externalTransactionId,
+      providerId: input.providerId,
+      walletId: normalizedWalletId,
+      roundId: input.roundId,
+      kind: input.kind,
+      status: result.status,
+      ...(result.failureCode ? { failureCode: result.failureCode } : {}),
+      idempotentReplay: result.idempotentReplay,
+      channel: input.channel,
+      durationMs: Math.round(elapsedSeconds * 1_000),
+    });
+
     return result;
   }
 }

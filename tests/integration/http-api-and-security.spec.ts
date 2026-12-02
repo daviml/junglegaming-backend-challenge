@@ -857,4 +857,30 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
       }),
     ).toThrow(/Authentication principal is required/);
   });
+
+  it("sanitizes malformed X-Correlation-Id headers and sets nosniff + Cache-Control: no-store", async () => {
+    const malformedRes = await fetch(`${baseUrl}/health/live`, {
+      headers: {
+        "X-Correlation-Id": "bad id with spaces;injected",
+      },
+    });
+    expect(malformedRes.status).toBe(200);
+    const replacedId = malformedRes.headers.get("x-correlation-id") ?? "";
+    expect(replacedId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    );
+    expect(malformedRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(malformedRes.headers.get("cache-control")).toBe("no-store");
+
+    const validCorrelationId = "corr-valid_123:trace.42";
+    const validRes = await fetch(`${baseUrl}/health/live`, {
+      headers: {
+        "X-Correlation-Id": validCorrelationId,
+      },
+    });
+    expect(validRes.status).toBe(200);
+    expect(validRes.headers.get("x-correlation-id")).toBe(validCorrelationId);
+    expect(validRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(validRes.headers.get("cache-control")).toBe("no-store");
+  });
 });

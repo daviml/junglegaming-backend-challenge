@@ -113,7 +113,7 @@ export class Wallet {
     if (this._balance.isLessThan(cmd.amount)) {
       throw new DomainInvariantError(
         failureCode,
-        `Insufficient wallet balance (${this._balance.toString()}) for debit (${cmd.amount.toString()})`,
+        "Insufficient wallet balance to cover requested debit operation",
       );
     }
 

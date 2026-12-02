@@ -11,7 +11,12 @@ import {
   WalletLedgerEntry,
 } from "../../domain";
 import { ConflictError, UnsupportedCurrencyError } from "../errors/application.errors";
-import { ClockPort, IdGeneratorPort, UnitOfWorkPort } from "../ports/ports";
+import {
+  ClockPort,
+  IdGeneratorPort,
+  ObservabilityPort,
+  UnitOfWorkPort,
+} from "../ports/ports";
 
 export interface OpenWalletInput {
   playerId: string;
@@ -54,6 +59,7 @@ export class OpenWalletUseCase {
     private readonly idGenerator: IdGeneratorPort,
     private readonly clock: ClockPort,
     private readonly supportedCurrencies: ReadonlySet<string>,
+    private readonly observability?: ObservabilityPort,
   ) {}
 
   public async execute(input: OpenWalletInput): Promise<OpenWalletOutput> {
@@ -68,7 +74,7 @@ export class OpenWalletUseCase {
     const walletId = this.idGenerator.newId();
 
     try {
-      return await this.unitOfWork.runInTransaction(async (ctx) => {
+      const opened = await this.unitOfWork.runInTransaction(async (ctx) => {
         const existing = await ctx.wallets.findByPlayerAndCurrency(
           playerId,
           initialMoney.currency,
@@ -143,6 +149,15 @@ export class OpenWalletUseCase {
           version: wallet.version,
         };
       });
+
+      this.observability?.info("Wallet opened", {
+        walletId: opened.id,
+        playerId: opened.playerId,
+        currency: opened.balance.currency,
+        version: opened.version,
+      });
+
+      return opened;
     } catch (err: unknown) {
       if (isUniqueViolation(err)) {
         throw new ConflictError(

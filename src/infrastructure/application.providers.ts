@@ -36,8 +36,14 @@ export const APPLICATION_USE_CASE_PROVIDERS: Provider[] = [
       uow: MikroOrmUnitOfWork,
       idGen: IdGeneratorPort,
       clock: ClockPort,
-    ) => new OpenWalletUseCase(uow, idGen, clock, loadAppEnv().supportedCurrenciesSet),
-    inject: [MikroOrmUnitOfWork, UUID_GENERATOR_TOKEN, SYSTEM_CLOCK_TOKEN],
+      obs: ObservabilityAdapter,
+    ) => new OpenWalletUseCase(uow, idGen, clock, loadAppEnv().supportedCurrenciesSet, obs),
+    inject: [
+      MikroOrmUnitOfWork,
+      UUID_GENERATOR_TOKEN,
+      SYSTEM_CLOCK_TOKEN,
+      ObservabilityAdapter,
+    ],
   },
   {
     provide: GetWalletUseCase,

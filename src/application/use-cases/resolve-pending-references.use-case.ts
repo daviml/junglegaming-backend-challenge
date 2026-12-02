@@ -106,6 +106,16 @@ export class ResolvePendingReferencesUseCase {
               channel: "worker",
               durationSeconds: (performance.now() - startedAt) / 1_000,
             });
+            this.observability.info("Pending reference transaction resolved", {
+              transactionId: freshTx.id,
+              externalTransactionId: freshTx.externalTransactionId,
+              providerId: freshTx.providerId,
+              walletId: freshTx.walletId,
+              kind: freshTx.kind,
+              status: freshTx.status,
+              ...(freshTx.failureCode ? { failureCode: freshTx.failureCode } : {}),
+              channel: "worker",
+            });
             return;
           }
 
@@ -172,6 +182,16 @@ export class ResolvePendingReferencesUseCase {
           status: finalStatus,
           channel: "worker",
           durationSeconds: (performance.now() - startedAt) / 1_000,
+        });
+        this.observability.info("Pending reference transaction resolved", {
+          transactionId: freshTx.id,
+          externalTransactionId: freshTx.externalTransactionId,
+          providerId: freshTx.providerId,
+          walletId: freshTx.walletId,
+          kind: freshTx.kind,
+          status: finalStatus,
+          ...(freshTx.failureCode ? { failureCode: freshTx.failureCode } : {}),
+          channel: "worker",
         });
       });
     }

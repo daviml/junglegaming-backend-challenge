@@ -78,7 +78,7 @@ export class WalletLedgerEntry {
 
     if (!entry.isBalanced()) {
       throw new LedgerImbalanceError(
-        `Unbalanced ledger entry for tx ${props.transactionId}: ${props.balanceBefore.toString()} (${props.direction} ${props.money.toString()}) != ${props.balanceAfter.toString()}`,
+        `Unbalanced ledger entry for transaction ${props.transactionId} (${props.direction})`,
       );
     }
 
