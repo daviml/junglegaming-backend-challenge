@@ -15,6 +15,7 @@ import { GetWagerTransactionUseCase } from "../../../application/use-cases/queri
 import { DomainInvariantError, WagerTransactionStatus } from "../../../domain";
 import { CorrelationContext } from "../../../infrastructure/observability/correlation.context";
 import type { AuthenticatedRequest } from "../guards/auth.guard";
+import { requireAuthorization } from "../guards/authorization.helper";
 import { SubmitWagerTransactionHttpSchema } from "../schemas/http.schemas";
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
@@ -53,6 +54,12 @@ export class WageringController {
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
+    const principal = requireAuthorization(req, {
+      allowedRoles: ["provider", "backoffice"],
+      requiredScope: "wagering:write",
+      action: "wagering:submit",
+    });
+
     if (Array.isArray(idempotencyKeyHeader)) {
       throw new DomainInvariantError(
         "INVALID_IDEMPOTENCY_KEY",
@@ -98,7 +105,7 @@ export class WageringController {
       referenceExternalTransactionId: body.referenceExternalTransactionId,
       correlationId,
       callerProviderId:
-        req.principal?.role === "provider" ? req.principal.providerId : undefined,
+        principal.role === "provider" ? principal.providerId : undefined,
       channel: "http",
     });
 
@@ -113,8 +120,13 @@ export class WageringController {
     @Param("transactionId") transactionId: string,
     @Req() req: AuthenticatedRequest,
   ) {
+    const principal = requireAuthorization(req, {
+      allowedRoles: ["provider", "backoffice"],
+      requiredScope: "wagering:read",
+      action: "wagering:read",
+    });
     CorrelationContext.enrich({ transactionId });
-    return this.getTransaction.getById(transactionId, req.principal);
+    return this.getTransaction.getById(transactionId, principal);
   }
 
   @Get("providers/:providerId/wagering/transactions/:externalTransactionId")
@@ -123,11 +135,16 @@ export class WageringController {
     @Param("externalTransactionId") externalTransactionId: string,
     @Req() req: AuthenticatedRequest,
   ) {
+    const principal = requireAuthorization(req, {
+      allowedRoles: ["provider", "backoffice"],
+      requiredScope: "wagering:read",
+      action: "wagering:read",
+    });
     CorrelationContext.enrich({ providerId });
     return this.getTransaction.getByProviderAndExternalId(
       providerId,
       externalTransactionId,
-      req.principal,
+      principal,
     );
   }
 }

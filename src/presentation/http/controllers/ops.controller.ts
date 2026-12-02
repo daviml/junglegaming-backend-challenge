@@ -1,6 +1,5 @@
 import {
   Controller,
-  ForbiddenException,
   Get,
   HttpStatus,
   Req,
@@ -9,6 +8,7 @@ import {
 import type { Response } from "express";
 import { SystemCheckupService } from "../../../infrastructure/diagnostics/system-checkup.service";
 import type { AuthenticatedRequest } from "../guards/auth.guard";
+import { requireAuthorization } from "../guards/authorization.helper";
 
 @Controller("ops")
 export class OpsController {
@@ -19,12 +19,11 @@ export class OpsController {
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
-    if (req.principal && req.principal.role !== "backoffice") {
-      throw new ForbiddenException({
-        code: "INSUFFICIENT_SCOPE",
-        message: "Only backoffice principals may execute system checkup",
-      });
-    }
+    requireAuthorization(req, {
+      allowedRoles: ["backoffice"],
+      requiredScope: "ops:reconcile",
+      action: "ops:checkup",
+    });
 
     const report = await this.checkup.runFullCheckup();
     const httpStatus =

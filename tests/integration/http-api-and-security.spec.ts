@@ -10,6 +10,8 @@ import { AppModule } from "../../src/app.module";
 import { loadAppEnv, resetAppEnvCache } from "../../src/infrastructure/config/env.config";
 import { StructuredLogger } from "../../src/infrastructure/observability/structured-logger.service";
 import { DatabaseService } from "../../src/infrastructure/persistence/database.service";
+import type { AuthenticatedRequest } from "../../src/presentation/http/guards/auth.guard";
+import { requireAuthorization } from "../../src/presentation/http/guards/authorization.helper";
 
 describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR Security (Real Postgres + SQS)", () => {
   let app: NestExpressApplication;
@@ -406,7 +408,7 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
       expect(unauthRes.status).toBe(401);
 
       // Mint real RS256 JWTs for backoffice, provider-a, and provider-b
-      const backofficeJwt = await new SignJWT({ scope: "wallets:write ops:reconcile" })
+      const backofficeJwt = await new SignJWT({ scope: "wallets:write wallets:read ops:reconcile" })
         .setProtectedHeader({ alg: "RS256", kid: "test-kid-1" })
         .setSubject("backoffice-admin")
         .setIssuer(issuer)
@@ -642,5 +644,217 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
         AUTH_ISSUER: "http://127.0.0.1:8081/realms/wagering",
       }),
     ).toThrow(/AUTH_AUDIENCE/);
+  });
+
+  async function withJwksApp<T>(
+    run: (ctx: {
+      url: string;
+      signToken: (claims: Record<string, unknown>, subject: string) => Promise<string>;
+    }) => Promise<T>,
+  ): Promise<T> {
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const jwk = await exportJWK(publicKey);
+    const kid = `test-kid-${randomUUID()}`;
+    jwk.kid = kid;
+    jwk.alg = "RS256";
+    jwk.use = "sig";
+
+    const jwksServer: HttpServer = createServer((req, res) => {
+      if (req.url === "/certs") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ keys: [jwk] }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => jwksServer.listen(0, "127.0.0.1", resolve));
+    const jwksPort = (jwksServer.address() as AddressInfo).port;
+    const issuer = `http://127.0.0.1:${jwksPort}/realms/wagering`;
+
+    process.env.AUTH_MODE = "jwks";
+    process.env.AUTH_JWKS_URI = `http://127.0.0.1:${jwksPort}/certs`;
+    process.env.AUTH_ISSUER = issuer;
+    process.env.AUTH_AUDIENCE = "wagering-processor";
+    resetAppEnvCache();
+
+    const jwksApp = await NestFactory.create<NestExpressApplication>(AppModule, {
+      logger: new StructuredLogger(),
+      bodyParser: true,
+    });
+    await jwksApp.listen(0, "127.0.0.1");
+    const url = `http://127.0.0.1:${(jwksApp.getHttpServer().address() as AddressInfo).port}`;
+
+    const signToken = (claims: Record<string, unknown>, subject: string) =>
+      new SignJWT(claims)
+        .setProtectedHeader({ alg: "RS256", kid })
+        .setSubject(subject)
+        .setIssuer(issuer)
+        .setAudience("wagering-processor")
+        .setExpirationTime("5m")
+        .sign(privateKey);
+
+    try {
+      return await run({ url, signToken });
+    } finally {
+      await jwksApp.close();
+      await new Promise<void>((resolve) => jwksServer.close(() => resolve()));
+      process.env.AUTH_MODE = "noop";
+      delete process.env.AUTH_JWKS_URI;
+      delete process.env.AUTH_ISSUER;
+      delete process.env.AUTH_AUDIENCE;
+      resetAppEnvCache();
+    }
+  }
+
+  it("blocks cross-provider access to GET /wallets/:id and GET /wallets/:id/ledger with 403 Forbidden", async () => {
+    await withJwksApp(async ({ url, signToken }) => {
+      const backofficeJwt = await signToken(
+        { scope: "wallets:write wallets:read ops:reconcile" },
+        "backoffice-admin",
+      );
+      const providerBJwt = await signToken(
+        { provider_id: "provider-b", scope: "wagering:write wagering:read wallets:read" },
+        "client-provider-b",
+      );
+
+      const createRes = await fetch(`${url}/wallets`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${backofficeJwt}`,
+        },
+        body: JSON.stringify({
+          playerId: `idor-wallet-player-${randomUUID()}`,
+          initialBalance: { amount: "100.00", currency: "BRL" },
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const secWallet = (await createRes.json()) as { id: string };
+
+      const providerGetWallet = await fetch(`${url}/wallets/${secWallet.id}`, {
+        headers: { Authorization: `Bearer ${providerBJwt}` },
+      });
+      expect(providerGetWallet.status).toBe(403);
+      const providerGetWalletBody = (await providerGetWallet.json()) as { code?: string };
+      expect(providerGetWalletBody.code).toBe("INSUFFICIENT_ROLE");
+
+      const providerGetLedger = await fetch(`${url}/wallets/${secWallet.id}/ledger`, {
+        headers: { Authorization: `Bearer ${providerBJwt}` },
+      });
+      expect(providerGetLedger.status).toBe(403);
+      const providerGetLedgerBody = (await providerGetLedger.json()) as { code?: string };
+      expect(providerGetLedgerBody.code).toBe("INSUFFICIENT_ROLE");
+
+      const backofficeGetWallet = await fetch(`${url}/wallets/${secWallet.id}`, {
+        headers: { Authorization: `Bearer ${backofficeJwt}` },
+      });
+      expect(backofficeGetWallet.status).toBe(200);
+
+      const backofficeGetLedger = await fetch(`${url}/wallets/${secWallet.id}/ledger`, {
+        headers: { Authorization: `Bearer ${backofficeJwt}` },
+      });
+      expect(backofficeGetLedger.status).toBe(200);
+    });
+  });
+
+  it("enforces granular OAuth2 scopes even when role is valid (e.g. provider with wagering:read only cannot POST bet)", async () => {
+    await withJwksApp(async ({ url, signToken }) => {
+      const backofficeJwt = await signToken(
+        { scope: "wallets:write wallets:read ops:reconcile" },
+        "backoffice-admin",
+      );
+      const providerAWriteJwt = await signToken(
+        { provider_id: "provider-a", scope: "wagering:write wagering:read" },
+        "client-provider-a-writer",
+      );
+      const providerAReadOnlyJwt = await signToken(
+        { provider_id: "provider-a", scope: "wagering:read" },
+        "client-provider-a-reader",
+      );
+
+      const playerId = `scope-player-${randomUUID()}`;
+      const createRes = await fetch(`${url}/wallets`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${backofficeJwt}`,
+        },
+        body: JSON.stringify({
+          playerId,
+          initialBalance: { amount: "80.00", currency: "BRL" },
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const wallet = (await createRes.json()) as { id: string };
+
+      const extId = `scope-bet-${randomUUID()}`;
+      const betRes = await fetch(`${url}/wagering/transactions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${providerAWriteJwt}`,
+          "Idempotency-Key": `provider-a:${extId}`,
+        },
+        body: JSON.stringify({
+          providerId: "provider-a",
+          externalTransactionId: extId,
+          playerId,
+          walletId: wallet.id,
+          roundId: "r-scope",
+          gameId: "fortune-chimp",
+          kind: "BET",
+          money: { amount: "10.00", currency: "BRL" },
+        }),
+      });
+      expect(betRes.status).toBe(201);
+      const betBody = (await betRes.json()) as { transactionId: string };
+
+      // Read-only provider token CAN read its own transaction
+      const readByIdRes = await fetch(`${url}/wagering/transactions/${betBody.transactionId}`, {
+        headers: { Authorization: `Bearer ${providerAReadOnlyJwt}` },
+      });
+      expect(readByIdRes.status).toBe(200);
+
+      const readByExtRes = await fetch(
+        `${url}/providers/provider-a/wagering/transactions/${extId}`,
+        { headers: { Authorization: `Bearer ${providerAReadOnlyJwt}` } },
+      );
+      expect(readByExtRes.status).toBe(200);
+
+      // Read-only provider token CANNOT submit a new BET -> 403 INSUFFICIENT_SCOPE
+      const forbiddenBetRes = await fetch(`${url}/wagering/transactions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${providerAReadOnlyJwt}`,
+          "Idempotency-Key": `provider-a:forbidden-${randomUUID()}`,
+        },
+        body: JSON.stringify({
+          providerId: "provider-a",
+          externalTransactionId: `forbidden-${randomUUID()}`,
+          playerId,
+          walletId: wallet.id,
+          roundId: "r-scope-2",
+          gameId: "fortune-chimp",
+          kind: "BET",
+          money: { amount: "5.00", currency: "BRL" },
+        }),
+      });
+      expect(forbiddenBetRes.status).toBe(403);
+      const forbiddenBetBody = (await forbiddenBetRes.json()) as { code?: string };
+      expect(forbiddenBetBody.code).toBe("INSUFFICIENT_SCOPE");
+    });
+  });
+
+  it("fails closed with 401 UNAUTHENTICATED when requireAuthorization receives a request without principal", () => {
+    const reqWithoutPrincipal = {} as AuthenticatedRequest;
+    expect(() =>
+      requireAuthorization(reqWithoutPrincipal, {
+        allowedRoles: ["backoffice"],
+        requiredScope: "wallets:read",
+        action: "wallets:read",
+      }),
+    ).toThrow(/Authentication principal is required/);
   });
 });

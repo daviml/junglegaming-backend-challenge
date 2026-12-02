@@ -1,7 +1,6 @@
 import {
   Body,
   Controller,
-  ForbiddenException,
   Get,
   HttpCode,
   HttpStatus,
@@ -18,19 +17,11 @@ import {
 import { ReconcileWalletUseCase } from "../../../application/use-cases/reconcile-wallet.use-case";
 import { CorrelationContext } from "../../../infrastructure/observability/correlation.context";
 import type { AuthenticatedRequest } from "../guards/auth.guard";
+import { requireAuthorization } from "../guards/authorization.helper";
 import {
   LedgerQueryHttpSchema,
   OpenWalletHttpSchema,
 } from "../schemas/http.schemas";
-
-function assertBackofficeRole(req: AuthenticatedRequest, action: string): void {
-  if (req.principal && req.principal.role !== "backoffice") {
-    throw new ForbiddenException({
-      code: "INSUFFICIENT_SCOPE",
-      message: `Only backoffice principals may perform '${action}'`,
-    });
-  }
-}
 
 @Controller("wallets")
 export class WalletsController {
@@ -47,7 +38,11 @@ export class WalletsController {
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest,
   ) {
-    assertBackofficeRole(req, "wallets:create");
+    requireAuthorization(req, {
+      allowedRoles: ["backoffice"],
+      requiredScope: "wallets:write",
+      action: "wallets:create",
+    });
     const body = OpenWalletHttpSchema.parse(rawBody);
     const correlationId = CorrelationContext.get()?.correlationId ?? "http-open-wallet";
 
@@ -62,7 +57,15 @@ export class WalletsController {
   }
 
   @Get(":walletId")
-  public async findOne(@Param("walletId") walletId: string) {
+  public async findOne(
+    @Param("walletId") walletId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    requireAuthorization(req, {
+      allowedRoles: ["backoffice"],
+      requiredScope: "wallets:read",
+      action: "wallets:read",
+    });
     CorrelationContext.enrich({ walletId });
     return this.getWallet.execute(walletId);
   }
@@ -71,7 +74,13 @@ export class WalletsController {
   public async getLedger(
     @Param("walletId") walletId: string,
     @Query() rawQuery: unknown,
+    @Req() req: AuthenticatedRequest,
   ) {
+    requireAuthorization(req, {
+      allowedRoles: ["backoffice"],
+      requiredScope: "wallets:read",
+      action: "wallets:ledger",
+    });
     CorrelationContext.enrich({ walletId });
     const query = LedgerQueryHttpSchema.parse(rawQuery);
     return this.listLedger.execute({
@@ -87,7 +96,11 @@ export class WalletsController {
     @Param("walletId") walletId: string,
     @Req() req: AuthenticatedRequest,
   ) {
-    assertBackofficeRole(req, "wallets:reconcile");
+    requireAuthorization(req, {
+      allowedRoles: ["backoffice"],
+      requiredScope: "ops:reconcile",
+      action: "wallets:reconcile",
+    });
     CorrelationContext.enrich({ walletId });
     return this.reconcileWallet.execute(walletId);
   }
