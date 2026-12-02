@@ -173,7 +173,8 @@ export class SubmitWagerTransactionRequestModel {
     minLength: 1,
     maxLength: 255,
     description:
-      "externalTransactionId da BET referenciada. Obrigatório para WIN/LOSS/REFUND/ROLLBACK; proibido para BET.",
+      "externalTransactionId da transação referenciada. Obrigatório para REFUND (referencia BET) e ROLLBACK " +
+      "(referencia BET, WIN ou REFUND); opcional para WIN e LOSS (referenciam BET); proibido para BET.",
     example: "bet-0001",
   })
   public referenceExternalTransactionId?: string;
@@ -244,7 +245,8 @@ export class WagerTransactionDetailsModel {
 
   @ApiPropertyOptional({
     type: () => MoneyModel,
-    description: "Saldo observado no momento da rejeição (auditoria).",
+    description: "Saldo da carteira observado ao avaliar a transação, gravado em PROCESSED, PENDING_REFERENCE e REJECTED " +
+      "(auditoria e replay fiel da resposta original).",
   })
   public observedBalance?: MoneyModel;
 

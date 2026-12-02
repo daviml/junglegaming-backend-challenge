@@ -87,8 +87,9 @@ export class WageringController {
       "Papel `provider` (restrito ao próprio providerId) ou `backoffice`, com scope `wagering:write`.",
       "Idempotente por `Idempotency-Key`: repetir com o mesmo payload devolve o mesmo resultado",
       "(header `Idempotent-Replayed: true`); repetir com payload diferente devolve 409.",
-      "WIN/LOSS/REFUND/ROLLBACK cuja BET ainda não chegou ficam em PENDING_REFERENCE (202)",
-      "e são resolvidos de forma assíncrona pelo worker.",
+      "Transações com referenceExternalTransactionId (REFUND/ROLLBACK sempre; WIN/LOSS quando informada)",
+      "cuja transação referenciada (BET, WIN ou REFUND, conforme o kind) ainda não chegou ficam em",
+      "PENDING_REFERENCE (202) e são resolvidas de forma assíncrona pelo worker.",
     ].join(" "),
   })
   @ApiHeader({
@@ -106,7 +107,7 @@ export class WageringController {
   })
   @ApiResponse({
     status: 202,
-    description: "PENDING_REFERENCE — aguardando a BET referenciada",
+    description: "PENDING_REFERENCE — aguardando a transação referenciada (BET, WIN ou REFUND, conforme o kind)",
     type: WagerTransactionOutcomeModel,
     headers: IDEMPOTENT_REPLAYED_HEADER,
   })

@@ -112,7 +112,7 @@ export class WalletsController {
   @Get(":walletId/ledger")
   @ApiOperation({
     summary: "Lista o ledger da carteira (paginação por cursor)",
-    description: "Papel `backoffice` + scope `wallets:read`. Ordem cronológica; use `nextCursor` para a próxima página.",
+    description: "Papel `backoffice` + scope `wallets:read`. Ordem cronológica reversa (mais recentes primeiro); use `nextCursor` para avançar às páginas anteriores.",
   })
   @WALLET_ID_PARAM
   @ApiQuery({ name: "cursor", required: false, type: String, description: "Cursor opaco retornado em nextCursor" })

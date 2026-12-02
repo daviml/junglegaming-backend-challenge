@@ -7,7 +7,7 @@ export const BEARER_AUTH_SCHEME = "bearer";
 
 const API_DESCRIPTION = [
   "Processador distribuído de transações de aposta (BET/WIN/LOSS/REFUND/ROLLBACK) com carteira,",
-  "ledger imutável de partidas dobradas, idempotência por `Idempotency-Key` e Outbox/SQS FIFO.",
+  "ledger imutável append-only encadeado por carteira, idempotência por `Idempotency-Key` e Outbox/SQS FIFO.",
   "",
   "**Autenticação:** `Authorization: Bearer <token>`.",
   "- `AUTH_MODE=noop` (demo local): use `backoffice` ou `provider:<providerId>` como token.",

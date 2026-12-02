@@ -50,13 +50,15 @@ O script [`scripts/load-test.ts`](../scripts/load-test.ts) executa em *closed-lo
 
 ### 3.2 Reconciliação e `SystemCheckup` Pós-Carga
 - **Carteiras do teste reconciliadas via `POST /wallets/:id/reconciliation`:** `62 / 62` (`allConsistent: true`, `difference = 0.00 BRL`).
-- **Auditoria global `GET /ops/checkup` ao término:**
+- **Auditoria global `GET /ops/checkup` ao término** (as 7 verificações do `SystemCheckupService`, consultadas logo após `bun run test:load` numa stack recém-criada, por isso o banco contém só as `62` carteiras do teste):
   - `overallStatus`: **`healthy`**
-  - `WALLET_LEDGER_PARITY`: **`pass`** (`361` carteiras totais auditadas no banco, `0` divergências)
-  - `LEDGER_CHAIN_CONTINUITY`: **`pass`** (`0` quebras de sequência de versão ou saldo encadeado)
-  - `PENDING_REFERENCE_SLA`: **`pass`** (`0` expiradas)
-  - `OUTBOX_PUBLISHER_LAG`: **`pass`** (`pendingOutbox = 0`, `maxLagSeconds = 0`)
-  - `SQS_DLQ_DEPTH`: **`pass`** (`dlqMessages = 0`)
+  - `WALLET_LEDGER_PARITY`: **`pass`** (`62` carteiras auditadas, `0` divergências)
+  - `LEDGER_CHAIN_CONTINUITY`: **`pass`** (`brokenLinks = 0`, `tailMismatches = 0`)
+  - `TRANSACTION_LEDGER_COVERAGE`: **`pass`** (`processedWithoutLedger = 0`, `stuckPendingCount = 0`, `failedCount = 0`)
+  - `PENDING_REFERENCE_SLA`: **`pass`** (`activePending = 0`, `expiredPending = 0`)
+  - `OUTBOX_PUBLISHER_LAG`: **`pass`** (`pendingOutbox = 0`, `maxLagSeconds = 0`, `quarantinedCount = 0`)
+  - `INBOX_STUCK_MESSAGES`: **`pass`** (`staleUnprocessed = 0`)
+  - `SQS_DLQ_DEPTH`: **`pass`** (`visibleMessages = 0`, `inFlightMessages = 0`)
 
 ---
 

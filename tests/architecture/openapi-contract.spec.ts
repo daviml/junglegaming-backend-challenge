@@ -139,4 +139,17 @@ describe("OpenAPI contract", () => {
     expect(money.properties.amount?.type).toBe("string");
     expect(money.properties.amount?.pattern).toBeTruthy();
   });
+
+  it("describes the ledger and the reference rules as implemented by the domain", () => {
+    expect(document.info.description ?? "").not.toMatch(/partidas dobradas/i);
+
+    const request = document.components?.schemas?.SubmitWagerTransactionRequestModel as {
+      properties: Record<string, { description?: string }>;
+    };
+    const description = request.properties.referenceExternalTransactionId?.description ?? "";
+    expect(description).toMatch(/obrigatório para REFUND/i);
+    expect(description).toMatch(/opcional para WIN e LOSS/i);
+    expect(description).not.toMatch(/obrigatório para WIN/i);
+    expect(description).not.toMatch(/obrigatório para [^;]*LOSS/i);
+  });
 });
