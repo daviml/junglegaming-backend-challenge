@@ -107,7 +107,7 @@ bun run start:dev
 
 ## 4. Comandos de Teste, Qualidade e Carga
 
-Todos os testes de integração e concorrência executam contra **PostgreSQL e SQS reais em containers** (sem mocks de banco ou fila):
+Todos os testes de integração e concorrência executam contra **PostgreSQL e SQS reais em containers** (sem mocks de banco ou fila). Cada execução cria um banco descartável com as migrations aplicadas (`tests/support/isolated-database.preload.ts`) e o remove ao final, então as suítes podem rodar com a stack completa no ar sem disputar Outbox/Inbox com as réplicas:
 
 | Comando | O que executa |
 | :--- | :--- |

@@ -12,7 +12,7 @@ import { DatabaseService } from "../../src/infrastructure/persistence/database.s
 import type { AuthenticatedRequest } from "../../src/presentation/http/guards/auth.guard";
 import { requireAuthorization } from "../../src/presentation/http/guards/authorization.helper";
 
-describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR Security (Real Postgres + SQS)", () => {
+describe("HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR Security (Real Postgres + SQS)", () => {
   let app: NestExpressApplication;
   let baseUrl: string;
 

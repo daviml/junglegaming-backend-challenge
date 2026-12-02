@@ -35,7 +35,7 @@ import { SqsService } from "../../src/infrastructure/messaging/sqs.service";
 import { StructuredLogger } from "../../src/infrastructure/observability/structured-logger.service";
 import { DatabaseService } from "../../src/infrastructure/persistence/database.service";
 
-describe("Phase 3 — Application Use Cases, Idempotency, Pending References & Checkup (Real Postgres 17)", () => {
+describe("Application Use Cases, Idempotency, Pending References & Checkup (Real Postgres 17)", () => {
   let app: INestApplicationContext;
   let openWallet: OpenWalletUseCase;
   let getWallet: GetWalletUseCase;

@@ -6,7 +6,7 @@ function pgError(code: string, message = `pg error ${code}`): Error & { code: st
   return Object.assign(new Error(message), { code });
 }
 
-describe("isTransientDatabaseFailure (Passo 03 — 503 em falhas transitórias de DB)", () => {
+describe("UnitOfWork — Transient Database & Pool Failure Classification", () => {
   it("classifies PostgreSQL lock, serialization and statement_timeout SQLSTATEs as transient", () => {
     for (const code of ["55P03", "40P01", "40001", "57014"]) {
       expect(isTransientDatabaseFailure(pgError(code))).toEqual({ transient: true, code });

@@ -23,7 +23,7 @@ import { DatabaseService } from "../../src/infrastructure/persistence/database.s
 import { PgOutboxRepository } from "../../src/infrastructure/persistence/repositories/outbox.repository";
 import { MikroOrmUnitOfWork } from "../../src/infrastructure/persistence/unit-of-work";
 
-describe("Phase 2 — PostgreSQL Schema Constraints, Deferred Triggers & UnitOfWork (Real Postgres 17)", () => {
+describe("PostgreSQL Schema Constraints, Deferred Triggers & UnitOfWork (Real Postgres 17)", () => {
   let app: INestApplicationContext;
   let db: DatabaseService;
   let uow: MikroOrmUnitOfWork;

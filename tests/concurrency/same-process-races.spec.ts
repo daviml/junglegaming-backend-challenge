@@ -293,7 +293,7 @@ describe("Concurrency Suite A — Mandatory Parallelism Scenarios #1, #2 & #3 (R
     );
   });
 
-  it("Adversarial Audit: concurrent cross-wallet Idempotency-Key collision returns 1x 201 and 9x 409 (zero 500s) & handles uppercase/malformed UUIDs", async () => {
+  it("concurrent cross-wallet Idempotency-Key collision returns 1x 201 and 9x 409 (zero 500s) & handles uppercase/malformed UUIDs", async () => {
     const wallets = await Promise.all(
       Array.from({ length: 10 }, () => createWallet("100.00")),
     );

@@ -15,7 +15,7 @@ import { StructuredLogger } from "../../src/infrastructure/observability/structu
 import { DatabaseService } from "../../src/infrastructure/persistence/database.service";
 import { PgOutboxRepository } from "../../src/infrastructure/persistence/repositories/outbox.repository";
 
-describe("Phase 5 — AWS SQS FIFO Consumer, Persistent Inbox, Outbox Publisher, DLQ & Crash Recovery (Real Postgres + MiniStack)", () => {
+describe("AWS SQS FIFO Consumer, Persistent Inbox, Outbox Publisher, DLQ & Crash Recovery (Real Postgres + MiniStack)", () => {
   let app: INestApplicationContext;
   let sqs: SqsService;
   let consumer: WagerSqsConsumerWorker;
