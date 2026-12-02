@@ -190,4 +190,29 @@ describe("WagerTransaction, Canonical Hash & Messaging Entities (§6.3, §6.5, �
     inbox.markProcessed(now);
     expect(inbox.isProcessed()).toBe(true);
   });
+
+  it("forbids referenceExternalTransactionId on BET transactions", () => {
+    let caught: unknown;
+    try {
+      WagerTransaction.create({
+        id: "tx-bet-ref",
+        providerId: "provider-a",
+        externalTransactionId: "ext-bet-ref",
+        idempotencyKey: "provider-a:ext-bet-ref",
+        payloadHash: "sha256:789",
+        walletId: "w-1",
+        playerId: "p-1",
+        roundId: "r-1",
+        gameId: "g-1",
+        kind: WagerTransactionKind.Bet,
+        money: Money.from({ amount: "10.00", currency: "BRL" }),
+        referenceExternalTransactionId: "ext-some-other",
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(DomainInvariantError);
+    expect((caught as DomainInvariantError).code).toBe("UNEXPECTED_REFERENCE_TRANSACTION");
+  });
 });

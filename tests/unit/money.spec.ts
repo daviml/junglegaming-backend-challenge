@@ -73,4 +73,28 @@ describe("Money Value Object (§6.1)", () => {
     expect(() => brl.isLessThan(usd)).toThrow(CurrencyMismatchError);
     expect(() => brl.equals(usd)).toThrow(CurrencyMismatchError);
   });
+
+  it("accepts the maximum NUMERIC(20,2) boundary of 18 integer digits", () => {
+    const max = Money.from({ amount: "999999999999999999.99", currency: "BRL" });
+
+    expect(max.formatAmount()).toBe("999999999999999999.99");
+    expect(max.exceedsPersistablePrecision()).toBe(false);
+  });
+
+  it("rejects amounts with 19 or more integer digits with InvalidMoneyError", () => {
+    expect(() => Money.from({ amount: "1000000000000000000.00", currency: "BRL" })).toThrow(
+      InvalidMoneyError,
+    );
+    expect(() =>
+      Money.from({ amount: "1234567890123456789012345.00", currency: "BRL" }),
+    ).toThrow(InvalidMoneyError);
+  });
+
+  it("flags arithmetic results above NUMERIC(20,2) as exceeding persistable precision", () => {
+    const max = Money.from({ amount: "999999999999999999.99", currency: "BRL" });
+    const overflow = max.add(Money.from({ amount: "0.01", currency: "BRL" }));
+
+    expect(overflow.exceedsPersistablePrecision()).toBe(true);
+    expect(overflow.negate().exceedsPersistablePrecision()).toBe(true);
+  });
 });

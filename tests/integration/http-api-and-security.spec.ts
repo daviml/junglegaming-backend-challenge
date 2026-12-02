@@ -259,6 +259,109 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
     expect(checkupRes.status).toBe(200);
   });
 
+  async function openWallet(amount: string): Promise<{ id: string; playerId: string }> {
+    const playerId = `edge-player-${randomUUID()}`;
+    const res = await fetch(`${baseUrl}/wallets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ playerId, initialBalance: { amount, currency: "BRL" } }),
+    });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { id: string };
+    return { id: body.id, playerId };
+  }
+
+  async function submitWager(
+    idempotencyKey: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ status: number; code?: string }> {
+    const res = await fetch(`${baseUrl}/wagering/transactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify(payload),
+    });
+    const body = (await res.json()) as { code?: string };
+    return { status: res.status, code: body.code };
+  }
+
+  function wagerPayload(
+    wallet: { id: string; playerId: string },
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      providerId: "provider-a",
+      externalTransactionId: `edge-${randomUUID()}`,
+      playerId: wallet.playerId,
+      walletId: wallet.id,
+      roundId: "round-edge",
+      gameId: "fortune-chimp",
+      kind: "BET",
+      money: { amount: "10.00", currency: "BRL" },
+      ...overrides,
+    };
+  }
+
+  it("returns 400 INVALID_IDEMPOTENCY_KEY for a 300-char Idempotency-Key instead of 500", async () => {
+    const wallet = await openWallet("100.00");
+    const result = await submitWager("k".repeat(300), wagerPayload(wallet));
+
+    expect(result.status).toBe(400);
+    expect(result.code).toBe("INVALID_IDEMPOTENCY_KEY");
+  });
+
+  it("returns 400 INVALID_MONEY for a 25-digit BET amount instead of 500", async () => {
+    const wallet = await openWallet("100.00");
+    const result = await submitWager(
+      `provider-a:${randomUUID()}`,
+      wagerPayload(wallet, { money: { amount: "1234567890123456789012345.00", currency: "BRL" } }),
+    );
+
+    expect(result.status).toBe(400);
+    expect(result.code).toBe("INVALID_MONEY");
+  });
+
+  it("returns 400 INVALID_MONEY when opening a wallet with a 25-digit initial balance", async () => {
+    const res = await fetch(`${baseUrl}/wallets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        playerId: `edge-player-${randomUUID()}`,
+        initialBalance: { amount: "1234567890123456789012345.00", currency: "BRL" },
+      }),
+    });
+    const body = (await res.json()) as { code?: string };
+
+    expect(res.status).toBe(400);
+    expect(body.code).toBe("INVALID_MONEY");
+  });
+
+  it("returns 400 UNEXPECTED_REFERENCE_TRANSACTION for BET with referenceExternalTransactionId instead of 202", async () => {
+    const wallet = await openWallet("100.00");
+    const result = await submitWager(
+      `provider-a:${randomUUID()}`,
+      wagerPayload(wallet, { referenceExternalTransactionId: `ghost-${randomUUID()}` }),
+    );
+
+    expect(result.status).toBe(400);
+    expect(result.code).toBe("UNEXPECTED_REFERENCE_TRANSACTION");
+  });
+
+  it("returns 422 WALLET_BALANCE_OVERFLOW when a WIN would exceed NUMERIC(20,2) and keeps the balance intact", async () => {
+    const wallet = await openWallet("999999999999999990.00");
+    const result = await submitWager(
+      `provider-a:${randomUUID()}`,
+      wagerPayload(wallet, { kind: "WIN", money: { amount: "20.00", currency: "BRL" } }),
+    );
+
+    expect(result.status).toBe(422);
+    expect(result.code).toBe("WALLET_BALANCE_OVERFLOW");
+
+    const walletRes = await fetch(`${baseUrl}/wallets/${wallet.id}`);
+    const walletBody = (await walletRes.json()) as { balance: { amount: string }; version: number };
+    expect(walletBody.balance.amount).toBe("999999999999999990.00");
+    expect(walletBody.version).toBe(1);
+  });
+
   it("enforces cryptographic OIDC/JWKS Bearer validation (AUTH_MODE=jwks), backoffice RBAC and cross-provider anti-IDOR", async () => {
     const { publicKey, privateKey } = await generateKeyPair("RS256");
     const jwk = await exportJWK(publicKey);

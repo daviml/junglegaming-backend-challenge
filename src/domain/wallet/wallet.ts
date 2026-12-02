@@ -55,6 +55,13 @@ export class Wallet {
       );
     }
 
+    if (props.initialBalance.exceedsPersistablePrecision()) {
+      throw new DomainInvariantError(
+        "WALLET_BALANCE_OVERFLOW",
+        "Initial wallet balance exceeds maximum supported precision NUMERIC(20,2)",
+      );
+    }
+
     const now = props.createdAt ?? new Date();
     return new Wallet(
       props.id,
@@ -142,6 +149,12 @@ export class Wallet {
 
     const balanceBefore = this._balance;
     const balanceAfter = balanceBefore.add(cmd.amount);
+    if (balanceAfter.exceedsPersistablePrecision()) {
+      throw new DomainInvariantError(
+        "WALLET_BALANCE_OVERFLOW",
+        "Resulting wallet balance exceeds maximum supported precision NUMERIC(20,2)",
+      );
+    }
     const nextVersion = this._version + 1;
     const at = cmd.occurredAt ?? new Date();
 

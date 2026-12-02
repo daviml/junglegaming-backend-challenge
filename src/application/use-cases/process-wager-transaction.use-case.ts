@@ -408,6 +408,13 @@ export class ProcessWagerTransactionUseCase {
       );
     }
 
+    if (idempotencyKey.length > 255 || !/^[\x20-\x7E]+$/.test(idempotencyKey)) {
+      throw new DomainInvariantError(
+        "INVALID_IDEMPOTENCY_KEY",
+        "Idempotency-Key must contain 1 to 255 printable ASCII characters",
+      );
+    }
+
     if (input.callerProviderId && input.callerProviderId !== input.providerId) {
       throw new ProviderAccessDeniedError(
         `Provider '${input.callerProviderId}' cannot submit transactions on behalf of '${input.providerId}'`,

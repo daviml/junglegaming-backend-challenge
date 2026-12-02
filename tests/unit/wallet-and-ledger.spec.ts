@@ -114,4 +114,44 @@ describe("Wallet Aggregate & WalletLedgerEntry (§6.2 & §6.4)", () => {
       }),
     ).toThrow(LedgerImbalanceError);
   });
+
+  it("rejects credit that overflows NUMERIC(20,2) ceiling with WALLET_BALANCE_OVERFLOW", () => {
+    const wallet = Wallet.open({
+      id: "wallet-overflow",
+      playerId: "player-overflow",
+      initialBalance: Money.from({ amount: "999999999999999990.00", currency: "BRL" }),
+    });
+
+    let caught: unknown;
+    try {
+      wallet.credit({
+        entryId: "entry-overflow",
+        transactionId: "tx-win-overflow",
+        amount: Money.from({ amount: "20.00", currency: "BRL" }),
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(DomainInvariantError);
+    expect((caught as DomainInvariantError).code).toBe("WALLET_BALANCE_OVERFLOW");
+    expect(wallet.version).toBe(1);
+    expect(wallet.balance.formatAmount()).toBe("999999999999999990.00");
+  });
+
+  it("accepts credit that lands exactly on the NUMERIC(20,2) ceiling", () => {
+    const wallet = Wallet.open({
+      id: "wallet-ceiling",
+      playerId: "player-ceiling",
+      initialBalance: Money.from({ amount: "999999999999999990.00", currency: "BRL" }),
+    });
+
+    wallet.credit({
+      entryId: "entry-ceiling",
+      transactionId: "tx-win-ceiling",
+      amount: Money.from({ amount: "9.99", currency: "BRL" }),
+    });
+
+    expect(wallet.balance.formatAmount()).toBe("999999999999999999.99");
+  });
 });

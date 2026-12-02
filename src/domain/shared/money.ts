@@ -8,8 +8,13 @@ const MoneyDecimal = Decimal.clone({
   toExpPos: 30,
 });
 
-const STRICT_UNSIGNED_AMOUNT_REGEX = /^(?:0|[1-9]\d*)\.\d{2}$/;
-const STRICT_SIGNED_AMOUNT_REGEX = /^-?(?:0|[1-9]\d*)\.\d{2}$/;
+/**
+ * Teto persistível de `NUMERIC(20, 2)` no PostgreSQL: 18 dígitos inteiros + 2 decimais.
+ * Valores acima disso estourariam a coluna (SQLSTATE 22003) e virariam 500.
+ */
+const MAX_PERSISTABLE_AMOUNT = new MoneyDecimal("999999999999999999.99");
+const STRICT_UNSIGNED_AMOUNT_REGEX = /^(?:0|[1-9]\d{0,17})\.\d{2}$/;
+const STRICT_SIGNED_AMOUNT_REGEX = /^-?(?:0|[1-9]\d{0,17})\.\d{2}$/;
 const ISO_4217_CURRENCY_REGEX = /^[A-Z]{3}$/;
 
 export interface MoneyProps {
@@ -36,7 +41,7 @@ export class Money {
 
     if (typeof props.amount !== "string" || !STRICT_UNSIGNED_AMOUNT_REGEX.test(props.amount)) {
       throw new InvalidMoneyError(
-        `Invalid monetary amount '${String(props.amount)}': expected non-negative decimal string with exact scale 2 (e.g. "25.00")`,
+        `Invalid monetary amount '${String(props.amount)}': expected non-negative decimal string with exact scale 2 and at most 18 integer digits (e.g. "25.00")`,
       );
     }
 
@@ -97,6 +102,11 @@ export class Money {
 
   public isNegative(): boolean {
     return this.value.lt(0);
+  }
+
+  /** Indica se o valor absoluto ultrapassa o teto de `NUMERIC(20, 2)`. */
+  public exceedsPersistablePrecision(): boolean {
+    return this.value.abs().gt(MAX_PERSISTABLE_AMOUNT);
   }
 
   public isLessThan(other: Money): boolean {

@@ -17,6 +17,13 @@ import { CorrelationContext } from "../../../infrastructure/observability/correl
 import type { AuthenticatedRequest } from "../guards/auth.guard";
 import { SubmitWagerTransactionHttpSchema } from "../schemas/http.schemas";
 
+const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
+const PRINTABLE_ASCII_REGEX = /^[\x20-\x7E]+$/;
+
+function isValidIdempotencyKey(key: string): boolean {
+  return key.length <= MAX_IDEMPOTENCY_KEY_LENGTH && PRINTABLE_ASCII_REGEX.test(key);
+}
+
 function resolveSemanticHttpStatus(status: WagerTransactionStatus): number {
   switch (status) {
     case WagerTransactionStatus.Processed:
@@ -46,6 +53,13 @@ export class WageringController {
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
+    if (Array.isArray(idempotencyKeyHeader)) {
+      throw new DomainInvariantError(
+        "INVALID_IDEMPOTENCY_KEY",
+        "Multiple Idempotency-Key headers are not allowed",
+      );
+    }
+
     const idempotencyKey =
       typeof idempotencyKeyHeader === "string" ? idempotencyKeyHeader.trim() : "";
 
@@ -53,6 +67,13 @@ export class WageringController {
       throw new DomainInvariantError(
         "MISSING_IDEMPOTENCY_KEY",
         "Header 'Idempotency-Key' is mandatory for POST /wagering/transactions",
+      );
+    }
+
+    if (!isValidIdempotencyKey(idempotencyKey)) {
+      throw new DomainInvariantError(
+        "INVALID_IDEMPOTENCY_KEY",
+        "Header 'Idempotency-Key' must contain 1 to 255 printable ASCII characters",
       );
     }
 

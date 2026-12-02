@@ -93,6 +93,16 @@ export class WagerTransaction {
     }
 
     if (
+      props.kind === WagerTransactionKind.Bet &&
+      props.referenceExternalTransactionId !== undefined
+    ) {
+      throw new DomainInvariantError(
+        "UNEXPECTED_REFERENCE_TRANSACTION",
+        "BET transactions must not include referenceExternalTransactionId",
+      );
+    }
+
+    if (
       (props.kind === WagerTransactionKind.Refund || props.kind === WagerTransactionKind.Rollback) &&
       (!props.referenceExternalTransactionId || !props.referenceExternalTransactionId.trim())
     ) {
