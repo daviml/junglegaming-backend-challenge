@@ -1,6 +1,7 @@
 import { ForbiddenException, Injectable, UnauthorizedException } from "@nestjs/common";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { AuthenticatedPrincipal, ProviderIdentityPort } from "../../application/ports/ports";
+import { INTERNAL_PROVIDER_ID, isReservedProviderId } from "../../domain";
 import { loadAppEnv } from "../config/env.config";
 
 const NOOP_BACKOFFICE_SCOPES = [
@@ -61,6 +62,7 @@ export class ProviderIdentityAdapter implements ProviderIdentityPort {
         if (!providerId) {
           throw new UnauthorizedException("Invalid provider token format");
         }
+        this.assertProviderIdNotReserved(providerId);
         return {
           subject: `provider:${providerId}`,
           role: "provider",
@@ -109,6 +111,7 @@ export class ProviderIdentityAdapter implements ProviderIdentityPort {
         scopes.has("wallets:read");
 
       if (providerId) {
+        this.assertProviderIdNotReserved(providerId);
         return {
           subject: payload.sub ?? `provider:${providerId}`,
           role: "provider",
@@ -138,10 +141,19 @@ export class ProviderIdentityAdapter implements ProviderIdentityPort {
   }
 
   private extractBearerToken(header: string): string {
-    const [scheme, value] = header.split(" ");
-    if (!scheme || scheme.toLowerCase() !== "bearer" || !value?.trim()) {
+    const parts = header.trim().split(/\s+/);
+    if (parts.length !== 2 || parts[0]!.toLowerCase() !== "bearer" || !parts[1]) {
       throw new UnauthorizedException("Expected 'Authorization: Bearer <token>'");
     }
-    return value.trim();
+    return parts[1];
+  }
+
+  private assertProviderIdNotReserved(providerId: string): void {
+    if (isReservedProviderId(providerId)) {
+      throw new ForbiddenException({
+        code: "RESERVED_PROVIDER_ID",
+        message: `providerId '${INTERNAL_PROVIDER_ID}' is reserved for internal system transactions`,
+      });
+    }
   }
 }

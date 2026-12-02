@@ -15,5 +15,6 @@ export enum FailureCode {
   ReferenceNotProcessed = "REFERENCE_NOT_PROCESSED",
   ReferenceAmountMismatch = "REFERENCE_AMOUNT_MISMATCH",
   DuplicateReversal = "DUPLICATE_REVERSAL",
+  ReferenceAlreadyReversed = "REFERENCE_ALREADY_REVERSED",
   PermanentInfrastructureFailure = "PERMANENT_INFRASTRUCTURE_FAILURE",
 }

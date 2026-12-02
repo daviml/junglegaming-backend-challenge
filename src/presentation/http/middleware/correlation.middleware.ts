@@ -4,7 +4,7 @@ import type { NextFunction, Request, Response } from "express";
 import { CorrelationContext } from "../../../infrastructure/observability/correlation.context";
 
 export const CORRELATION_ID_HEADER = "x-correlation-id";
-const SAFE_CORRELATION_ID_REGEX = /^[a-zA-Z0-9._:-]{1,128}$/;
+export const SAFE_CORRELATION_ID_REGEX = /^[a-zA-Z0-9._:-]{1,128}$/;
 
 @Injectable()
 export class CorrelationMiddleware implements NestMiddleware {

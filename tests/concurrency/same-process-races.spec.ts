@@ -1,10 +1,9 @@
 import "reflect-metadata";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import { NestFactory } from "@nestjs/core";
 import type { NestExpressApplication } from "@nestjs/platform-express";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { AppModule } from "../../src/app.module";
+import { createHttpApplication } from "../../src/http-application.factory";
 import { resetAppEnvCache } from "../../src/infrastructure/config/env.config";
 import { StructuredLogger } from "../../src/infrastructure/observability/structured-logger.service";
 import { DatabaseService } from "../../src/infrastructure/persistence/database.service";
@@ -48,10 +47,7 @@ describe("Concurrency Suite A — Mandatory Parallelism Scenarios #1, #2 & #3 (R
     process.env.WORKERS_AUTO_START = "false";
     resetAppEnvCache();
 
-    app = await NestFactory.create<NestExpressApplication>(AppModule, {
-      logger: new StructuredLogger(),
-      bodyParser: true,
-    });
+    app = await createHttpApplication(new StructuredLogger());
     await app.listen(0, "127.0.0.1");
 
     const db = app.get(DatabaseService);

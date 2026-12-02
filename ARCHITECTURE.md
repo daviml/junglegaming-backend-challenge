@@ -141,6 +141,7 @@ stateDiagram-v2
 | `REFERENCE_NOT_PROCESSED` | Operação tenta reverter/premiar referência `REJECTED` | Não reenviar |
 | `REFERENCE_AMOUNT_MISMATCH` | Valor do `REFUND`/`ROLLBACK` difere do valor da referência (§7.5) | Enviar valor integral exato |
 | `DUPLICATE_REVERSAL` | Transação referenciada já possui reversão `PROCESSED` | Não reenviar |
+| `REFERENCE_ALREADY_REVERSED` | `WIN` aponta para uma `BET` que já sofreu `REFUND`/`ROLLBACK` `PROCESSED` (rodada anulada) | Não reenviar; a aposta já foi devolvida ao jogador |
 
 ### Mapeamento Semântico de Status HTTP (§9)
 

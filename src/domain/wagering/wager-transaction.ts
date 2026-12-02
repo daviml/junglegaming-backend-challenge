@@ -3,6 +3,16 @@ import { FailureCode } from "../shared/failure-code";
 import { Money } from "../shared/money";
 import { LedgerDirection } from "../wallet/wallet-ledger-entry";
 
+/**
+ * Namespace reservado às transações internas do sistema (ex.: `OPENING` de saldo inicial).
+ * Nenhum provedor externo pode operar ou consultar transações sob este `providerId`.
+ */
+export const INTERNAL_PROVIDER_ID = "internal";
+
+export function isReservedProviderId(providerId: string): boolean {
+  return providerId.trim().toLowerCase() === INTERNAL_PROVIDER_ID;
+}
+
 export enum WagerTransactionKind {
   Opening = "OPENING",
   Bet = "BET",
@@ -85,6 +95,13 @@ export class WagerTransaction {
   ) {}
 
   public static create(props: CreateWagerTransactionProps): WagerTransaction {
+    if (isReservedProviderId(props.providerId) && !props.allowInternalOpening) {
+      throw new DomainInvariantError(
+        "RESERVED_PROVIDER_ID",
+        `providerId '${INTERNAL_PROVIDER_ID}' is reserved for internal system transactions`,
+      );
+    }
+
     if (props.kind === WagerTransactionKind.Opening && !props.allowInternalOpening) {
       throw new DomainInvariantError(
         "INTERNAL_KIND_FORBIDDEN",

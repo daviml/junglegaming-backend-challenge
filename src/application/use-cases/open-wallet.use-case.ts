@@ -1,4 +1,5 @@
 import {
+  INTERNAL_PROVIDER_ID,
   computePayloadHash,
   LedgerDirection,
   Money,
@@ -105,7 +106,7 @@ export class OpenWalletUseCase {
 
           const openingTx = WagerTransaction.create({
             id: openingTxId,
-            providerId: "internal",
+            providerId: INTERNAL_PROVIDER_ID,
             externalTransactionId: `opening:${walletId}`,
             idempotencyKey: `opening:${walletId}`,
             payloadHash,

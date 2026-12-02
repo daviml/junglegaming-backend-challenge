@@ -1,9 +1,8 @@
 import "reflect-metadata";
 import type { AddressInfo } from "node:net";
-import { NestFactory } from "@nestjs/core";
 import type { NestExpressApplication } from "@nestjs/platform-express";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { AppModule } from "../../src/app.module";
+import { createHttpApplication } from "../../src/http-application.factory";
 import { StructuredLogger } from "../../src/infrastructure/observability/structured-logger.service";
 
 describe("Integration — NestJS Bootstrap, Health Checks & Observability (Real PostgreSQL + SQS)", () => {
@@ -12,10 +11,7 @@ describe("Integration — NestJS Bootstrap, Health Checks & Observability (Real 
 
   beforeAll(async () => {
     process.env.LOG_LEVEL = "silent";
-    app = await NestFactory.create<NestExpressApplication>(AppModule, {
-      logger: new StructuredLogger(),
-    });
-    app.enableShutdownHooks();
+    app = await createHttpApplication(new StructuredLogger());
     await app.listen(0, "127.0.0.1");
     const address = app.getHttpServer().address() as AddressInfo;
     baseUrl = `http://127.0.0.1:${address.port}`;

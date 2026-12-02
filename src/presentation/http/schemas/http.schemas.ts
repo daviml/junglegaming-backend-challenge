@@ -1,5 +1,14 @@
 import { z } from "zod";
-import { WagerTransactionKind } from "../../../domain";
+import { INTERNAL_PROVIDER_ID, isReservedProviderId, WagerTransactionKind } from "../../../domain";
+
+export const ExternalProviderIdHttpSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((value) => !isReservedProviderId(value), {
+    message: `providerId '${INTERNAL_PROVIDER_ID}' is reserved for internal system transactions`,
+  });
 
 /**
  * Contratos HTTP estritos (`.strict()` rejeita campos desconhecidos).
@@ -33,7 +42,7 @@ export const LedgerQueryHttpSchema = z
 
 export const SubmitWagerTransactionHttpSchema = z
   .object({
-    providerId: z.string().trim().min(1).max(128),
+    providerId: ExternalProviderIdHttpSchema,
     externalTransactionId: z.string().trim().min(1).max(255),
     playerId: z.string().trim().min(1).max(128),
     walletId: z.string().trim().min(1).max(64),

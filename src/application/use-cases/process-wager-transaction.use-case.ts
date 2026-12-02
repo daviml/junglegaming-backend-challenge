@@ -4,6 +4,7 @@ import {
   FailureCode,
   InboxMessage,
   IntegrationEvent,
+  isReservedProviderId,
   LedgerDirection,
   Money,
   MoneyProps,
@@ -235,6 +236,24 @@ export async function applyWagerRulesUnderWalletLock(params: {
         return { events };
       }
     }
+
+    // A WIN settles a BET; once that BET was refunded/rolled back the round is void and
+    // crediting a payout on top of the returned stake would pay the player twice.
+    if (tx.kind === WagerTransactionKind.Win) {
+      const betReversed = await ctx.transactions.hasProcessedReversalFor(refTx.id);
+      if (betReversed) {
+        tx.reject(FailureCode.ReferenceAlreadyReversed, wallet.balance, now);
+        events.push(
+          WagerTransactionRejected.from(tx, {
+            eventId: idGenerator.newId(),
+            correlationId,
+            causationId,
+            occurredAt: now,
+          }),
+        );
+        return { events };
+      }
+    }
   }
 
   // 4. Financial movement & ledger entry generation
@@ -397,6 +416,13 @@ export class ProcessWagerTransactionUseCase {
       throw new DomainInvariantError(
         "INTERNAL_KIND_FORBIDDEN",
         "OPENING transactions are internal and cannot be submitted externally",
+      );
+    }
+
+    if (isReservedProviderId(input.providerId)) {
+      throw new DomainInvariantError(
+        "RESERVED_PROVIDER_ID",
+        "providerId 'internal' is reserved for internal system transactions",
       );
     }
 

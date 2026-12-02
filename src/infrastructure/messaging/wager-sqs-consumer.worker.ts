@@ -13,7 +13,7 @@ import {
   UnsupportedCurrencyError,
 } from "../../application/errors/application.errors";
 import { ProcessWagerTransactionUseCase } from "../../application/use-cases/process-wager-transaction.use-case";
-import { DomainError, WagerTransactionKind } from "../../domain";
+import { DomainError, isReservedProviderId, WagerTransactionKind } from "../../domain";
 import { loadAppEnv } from "../config/env.config";
 import { CorrelationContext } from "../observability/correlation.context";
 import { MetricsService } from "../observability/metrics.service";
@@ -28,7 +28,14 @@ export const SqsWagerMessageEnvelopeSchema = z
     correlationId: z.string().trim().min(1).max(128).optional(),
     data: z
       .object({
-        providerId: z.string().trim().min(1).max(128),
+        providerId: z
+          .string()
+          .trim()
+          .min(1)
+          .max(128)
+          .refine((value) => !isReservedProviderId(value), {
+            message: "providerId 'internal' is reserved for internal system transactions",
+          }),
         externalTransactionId: z.string().trim().min(1).max(255),
         idempotencyKey: z.string().trim().min(1).max(255),
         playerId: z.string().trim().min(1).max(128),

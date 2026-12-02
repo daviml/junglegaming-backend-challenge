@@ -2,11 +2,10 @@ import "reflect-metadata";
 import { randomUUID } from "node:crypto";
 import { createServer, Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { NestFactory } from "@nestjs/core";
 import type { NestExpressApplication } from "@nestjs/platform-express";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { AppModule } from "../../src/app.module";
+import { createHttpApplication } from "../../src/http-application.factory";
 import { loadAppEnv, resetAppEnvCache } from "../../src/infrastructure/config/env.config";
 import { StructuredLogger } from "../../src/infrastructure/observability/structured-logger.service";
 import { DatabaseService } from "../../src/infrastructure/persistence/database.service";
@@ -22,12 +21,7 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
     process.env.AUTH_MODE = "noop";
     resetAppEnvCache();
 
-    app = await NestFactory.create<NestExpressApplication>(AppModule, {
-      logger: new StructuredLogger(),
-      bodyParser: true,
-    });
-    app.useBodyParser("json", { limit: "32kb" });
-    app.enableShutdownHooks();
+    app = await createHttpApplication(new StructuredLogger());
 
     await app.listen(0, "127.0.0.1");
     const db = app.get(DatabaseService);
@@ -364,6 +358,108 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
     expect(walletBody.version).toBe(1);
   });
 
+  it("returns 413 PAYLOAD_TOO_LARGE with correlationId for bodies above 32kb (no 500 fallback)", async () => {
+    const res = await fetch(`${baseUrl}/wallets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Correlation-Id": "corr-too-large" },
+      body: JSON.stringify({ playerId: "x".repeat(40 * 1024) }),
+    });
+    const body = (await res.json()) as { code?: string; correlationId?: string };
+
+    expect(res.status).toBe(413);
+    expect(body.code).toBe("PAYLOAD_TOO_LARGE");
+    expect(body.correlationId).toBe("corr-too-large");
+    expect(res.headers.get("x-correlation-id")).toBe("corr-too-large");
+  });
+
+  it("rejects a 64kb body with 413 (the 32kb limit is not overridden by the 100kb default parser)", async () => {
+    const res = await fetch(`${baseUrl}/wallets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ playerId: "y".repeat(64 * 1024) }),
+    });
+    expect(res.status).toBe(413);
+  });
+
+  it("returns 400 with correlationId for malformed JSON bodies", async () => {
+    const res = await fetch(`${baseUrl}/wallets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: '{"playerId": ',
+    });
+    const body = (await res.json()) as { code?: string; correlationId?: string };
+
+    expect(res.status).toBe(400);
+    expect(body.correlationId).toBeString();
+    expect(body.correlationId).toBe(res.headers.get("x-correlation-id") ?? "");
+  });
+
+  it("rejects Authorization headers with extra segments after the Bearer token (401)", async () => {
+    const res = await fetch(`${baseUrl}/ops/checkup`, {
+      headers: { Authorization: "Bearer backoffice extra" },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it("reserves providerId 'internal': provider token 403, body 400 and provider route 400", async () => {
+    const tokenRes = await fetch(`${baseUrl}/wagering/transactions/${randomUUID()}`, {
+      headers: { Authorization: "Bearer provider:internal" },
+    });
+    const tokenBody = (await tokenRes.json()) as { code?: string };
+    expect(tokenRes.status).toBe(403);
+    expect(tokenBody.code).toBe("RESERVED_PROVIDER_ID");
+
+    const wallet = await openWallet("100.00");
+    const bodyResult = await submitWager(
+      `internal:${randomUUID()}`,
+      wagerPayload(wallet, { providerId: "Internal" }),
+    );
+    expect(bodyResult.status).toBe(400);
+
+    // The OPENING transaction of this wallet lives under providerId 'internal'
+    const routeRes = await fetch(
+      `${baseUrl}/providers/internal/wagering/transactions/opening:${wallet.id}`,
+    );
+    expect(routeRes.status).toBe(400);
+  });
+
+  it("rejects WIN on a BET already refunded with REFERENCE_ALREADY_REVERSED and keeps the balance", async () => {
+    const wallet = await openWallet("100.00");
+    const betExternalId = `edge-bet-${randomUUID()}`;
+
+    const bet = await submitWager(
+      `provider-a:${randomUUID()}`,
+      wagerPayload(wallet, { externalTransactionId: betExternalId }),
+    );
+    expect(bet.status).toBe(201);
+
+    const refund = await submitWager(
+      `provider-a:${randomUUID()}`,
+      wagerPayload(wallet, { kind: "REFUND", referenceExternalTransactionId: betExternalId }),
+    );
+    expect(refund.status).toBe(201);
+
+    const winRes = await fetch(`${baseUrl}/wagering/transactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": `provider-a:${randomUUID()}` },
+      body: JSON.stringify(
+        wagerPayload(wallet, {
+          kind: "WIN",
+          money: { amount: "50.00", currency: "BRL" },
+          referenceExternalTransactionId: betExternalId,
+        }),
+      ),
+    });
+    const win = (await winRes.json()) as { status?: string; failureCode?: string };
+    expect(winRes.status).toBe(422);
+    expect(win.status).toBe("REJECTED");
+    expect(win.failureCode).toBe("REFERENCE_ALREADY_REVERSED");
+
+    const walletRes = await fetch(`${baseUrl}/wallets/${wallet.id}`);
+    const walletBody = (await walletRes.json()) as { balance: { amount: string } };
+    expect(walletBody.balance.amount).toBe("100.00");
+  });
+
   it("enforces cryptographic OIDC/JWKS Bearer validation (AUTH_MODE=jwks), backoffice RBAC and cross-provider anti-IDOR", async () => {
     const { publicKey, privateKey } = await generateKeyPair("RS256");
     const jwk = await exportJWK(publicKey);
@@ -391,10 +487,7 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
     process.env.AUTH_AUDIENCE = "wagering-processor";
     resetAppEnvCache();
 
-    const jwksApp = await NestFactory.create<NestExpressApplication>(AppModule, {
-      logger: new StructuredLogger(),
-      bodyParser: true,
-    });
+    const jwksApp = await createHttpApplication(new StructuredLogger());
     await jwksApp.listen(0, "127.0.0.1");
     const jwksAppUrl = `http://127.0.0.1:${(jwksApp.getHttpServer().address() as AddressInfo).port}`;
 
@@ -560,10 +653,7 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
     process.env.AUTH_AUDIENCE = "wagering-processor";
     resetAppEnvCache();
 
-    const jwksApp = await NestFactory.create<NestExpressApplication>(AppModule, {
-      logger: new StructuredLogger(),
-      bodyParser: true,
-    });
+    const jwksApp = await createHttpApplication(new StructuredLogger());
     await jwksApp.listen(0, "127.0.0.1");
     const jwksAppUrl = `http://127.0.0.1:${(jwksApp.getHttpServer().address() as AddressInfo).port}`;
 
@@ -693,10 +783,7 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
     process.env.AUTH_AUDIENCE = "wagering-processor";
     resetAppEnvCache();
 
-    const jwksApp = await NestFactory.create<NestExpressApplication>(AppModule, {
-      logger: new StructuredLogger(),
-      bodyParser: true,
-    });
+    const jwksApp = await createHttpApplication(new StructuredLogger());
     await jwksApp.listen(0, "127.0.0.1");
     const url = `http://127.0.0.1:${(jwksApp.getHttpServer().address() as AddressInfo).port}`;
 

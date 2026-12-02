@@ -16,7 +16,10 @@ import { DomainInvariantError, WagerTransactionStatus } from "../../../domain";
 import { CorrelationContext } from "../../../infrastructure/observability/correlation.context";
 import type { AuthenticatedRequest } from "../guards/auth.guard";
 import { requireAuthorization } from "../guards/authorization.helper";
-import { SubmitWagerTransactionHttpSchema } from "../schemas/http.schemas";
+import {
+  ExternalProviderIdHttpSchema,
+  SubmitWagerTransactionHttpSchema,
+} from "../schemas/http.schemas";
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
 const PRINTABLE_ASCII_REGEX = /^[\x20-\x7E]+$/;
@@ -140,6 +143,7 @@ export class WageringController {
       requiredScope: "wagering:read",
       action: "wagering:read",
     });
+    ExternalProviderIdHttpSchema.parse(providerId);
     CorrelationContext.enrich({ providerId });
     return this.getTransaction.getByProviderAndExternalId(
       providerId,
