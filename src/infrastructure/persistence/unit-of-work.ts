@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { TransactionContext } from "@mikro-orm/core";
+import { UniqueConstraintViolationError } from "../../application/errors/application.errors";
 import {
   TransactionalContext,
   TransactionOptions,
@@ -20,8 +21,9 @@ import { PgWalletRepository } from "./repositories/wallet.repository";
  * A classe `08xxx` (Connection Exception) é tratada por prefixo em `isTransientDatabaseFailure`.
  *
  * ATENÇÃO: violações de constraint (`23505`, `23503`, `23514`) e erros de dados
- * (`22001`, `22003`) NUNCA podem entrar aqui — `ProcessWagerTransactionUseCase` depende
- * de receber `23505` intacto para resolver corridas cross-wallet de `Idempotency-Key`.
+ * (`22001`, `22003`) NUNCA podem entrar aqui. `23505` é traduzido para
+ * `UniqueConstraintViolationError`, que `ProcessWagerTransactionUseCase` usa para resolver
+ * corridas cross-wallet de `Idempotency-Key`; um retry cego esconderia esse conflito.
  */
 const PG_TRANSIENT_SQLSTATES = new Set([
   // Lock / concorrência
@@ -72,6 +74,8 @@ const TRANSIENT_MESSAGE_FRAGMENTS = [
 ];
 
 const MAX_CAUSE_DEPTH = 5;
+
+const PG_UNIQUE_VIOLATION = "23505";
 
 export class TransientDatabaseError extends Error {
   public readonly sqlState?: string;
@@ -148,6 +152,27 @@ export function isTransientDatabaseFailure(err: unknown): { transient: boolean; 
 }
 
 /**
+ * Procura `23505` (unique_violation) no erro e em sua cadeia `cause` e devolve o nó que o
+ * carrega, para preservar o nome da constraint quando o driver o informa.
+ */
+export function findUniqueViolation(err: unknown): object | undefined {
+  let current: unknown = err;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) {
+    if (typeof current !== "object" || current === null) {
+      return undefined;
+    }
+    if (
+      readStringProp(current, "code") === PG_UNIQUE_VIOLATION ||
+      readStringProp(current, "sqlState") === PG_UNIQUE_VIOLATION
+    ) {
+      return current;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/**
  * Implementação MikroORM do `UnitOfWorkPort` garantindo que Inbox, Wallet, Transação,
  * Ledger e Outbox rodem em uma única transação SQL com `lock_timeout` e `statement_timeout`
  * locais (protegendo o pool de conexões sob contenção).
@@ -206,6 +231,13 @@ export class MikroOrmUnitOfWork implements UnitOfWorkPort {
         throw new TransientDatabaseError(
           err instanceof Error ? err.message : "Transient database unavailability or timeout",
           classification.code,
+        );
+      }
+      const uniqueViolation = findUniqueViolation(err);
+      if (uniqueViolation) {
+        throw new UniqueConstraintViolationError(
+          err instanceof Error ? err.message : "Unique constraint violation",
+          { constraint: readStringProp(uniqueViolation, "constraint"), cause: err },
         );
       }
       throw err;

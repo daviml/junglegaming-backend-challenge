@@ -36,3 +36,17 @@ export class UnsupportedCurrencyError extends DomainError {
     super(`Currency '${currency}' is not enabled in SUPPORTED_CURRENCIES`);
   }
 }
+
+/**
+ * Violação de unicidade detectada pela persistência (corrida entre submissões concorrentes).
+ * Não estende `DomainError`: quando nenhum caso de uso a trata, continua sendo erro interno.
+ */
+export class UniqueConstraintViolationError extends Error {
+  public readonly constraint?: string;
+
+  public constructor(message: string, options?: { constraint?: string; cause?: unknown }) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = "UniqueConstraintViolationError";
+    this.constraint = options?.constraint;
+  }
+}

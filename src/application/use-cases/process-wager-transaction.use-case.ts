@@ -23,6 +23,7 @@ import {
   ConflictError,
   ProviderAccessDeniedError,
   ResourceNotFoundError,
+  UniqueConstraintViolationError,
 } from "../errors/application.errors";
 import {
   ClockPort,
@@ -84,32 +85,27 @@ export async function applyWagerRulesUnderWalletLock(params: {
   const { tx, wallet, ctx, idGenerator, now, correlationId, causationId } = params;
   const events: Array<IntegrationEvent<unknown>> = [];
 
+  const eventContext = () => ({
+    eventId: idGenerator.newId(),
+    correlationId,
+    causationId,
+    occurredAt: now,
+  });
+
+  const rejectWith = (code: FailureCode) => {
+    tx.reject(code, wallet.balance, now);
+    events.push(WagerTransactionRejected.from(tx, eventContext()));
+    return { events };
+  };
+
   // 1. Player ownership validation
   if (wallet.playerId !== tx.playerId) {
-    tx.reject(FailureCode.WalletPlayerMismatch, wallet.balance, now);
-    events.push(
-      WagerTransactionRejected.from(tx, {
-        eventId: idGenerator.newId(),
-        correlationId,
-        causationId,
-        occurredAt: now,
-      }),
-    );
-    return { events };
+    return rejectWith(FailureCode.WalletPlayerMismatch);
   }
 
   // 2. Currency match validation
   if (wallet.currency !== tx.money.currency) {
-    tx.reject(FailureCode.CurrencyMismatch, wallet.balance, now);
-    events.push(
-      WagerTransactionRejected.from(tx, {
-        eventId: idGenerator.newId(),
-        correlationId,
-        causationId,
-        occurredAt: now,
-      }),
-    );
-    return { events };
+    return rejectWith(FailureCode.CurrencyMismatch);
   }
 
   // 3. Reference resolution & invariants (REFUND, ROLLBACK, or WIN with explicit reference)
@@ -123,27 +119,11 @@ export async function applyWagerRulesUnderWalletLock(params: {
     if (!refTx || !refTx.isTerminal()) {
       if (params.allowPendingReference) {
         tx.markPendingReference(wallet.balance);
-        events.push(
-          WagerTransactionPendingReference.from(tx, {
-            eventId: idGenerator.newId(),
-            correlationId,
-            causationId,
-            occurredAt: now,
-          }),
-        );
+        events.push(WagerTransactionPendingReference.from(tx, eventContext()));
         return { events };
       }
 
-      tx.reject(FailureCode.ReferenceNotFound, wallet.balance, now);
-      events.push(
-        WagerTransactionRejected.from(tx, {
-          eventId: idGenerator.newId(),
-          correlationId,
-          causationId,
-          occurredAt: now,
-        }),
-      );
-      return { events };
+      return rejectWith(FailureCode.ReferenceNotFound);
     }
 
     // §7.2: Reference must belong to same provider, player, wallet, currency and round
@@ -155,16 +135,7 @@ export async function applyWagerRulesUnderWalletLock(params: {
       refTx.roundId === tx.roundId;
 
     if (!sameContext) {
-      tx.reject(FailureCode.ReferenceContextMismatch, wallet.balance, now);
-      events.push(
-        WagerTransactionRejected.from(tx, {
-          eventId: idGenerator.newId(),
-          correlationId,
-          causationId,
-          occurredAt: now,
-        }),
-      );
-      return { events };
+      return rejectWith(FailureCode.ReferenceContextMismatch);
     }
 
     // §7.3: Valid referenced kind
@@ -178,30 +149,12 @@ export async function applyWagerRulesUnderWalletLock(params: {
           refTx.kind === WagerTransactionKind.Refund));
 
     if (!validKind) {
-      tx.reject(FailureCode.InvalidReferenceKind, wallet.balance, now);
-      events.push(
-        WagerTransactionRejected.from(tx, {
-          eventId: idGenerator.newId(),
-          correlationId,
-          causationId,
-          occurredAt: now,
-        }),
-      );
-      return { events };
+      return rejectWith(FailureCode.InvalidReferenceKind);
     }
 
     // Referenced transaction must be PROCESSED
     if (refTx.status !== WagerTransactionStatus.Processed) {
-      tx.reject(FailureCode.ReferenceNotProcessed, wallet.balance, now);
-      events.push(
-        WagerTransactionRejected.from(tx, {
-          eventId: idGenerator.newId(),
-          correlationId,
-          causationId,
-          occurredAt: now,
-        }),
-      );
-      return { events };
+      return rejectWith(FailureCode.ReferenceNotProcessed);
     }
 
     // Reversal rules (§7.4 & §7.5)
@@ -210,30 +163,12 @@ export async function applyWagerRulesUnderWalletLock(params: {
       tx.kind === WagerTransactionKind.Rollback
     ) {
       if (!tx.money.equals(refTx.money)) {
-        tx.reject(FailureCode.ReferenceAmountMismatch, wallet.balance, now);
-        events.push(
-          WagerTransactionRejected.from(tx, {
-            eventId: idGenerator.newId(),
-            correlationId,
-            causationId,
-            occurredAt: now,
-          }),
-        );
-        return { events };
+        return rejectWith(FailureCode.ReferenceAmountMismatch);
       }
 
       const alreadyReversed = await ctx.transactions.hasProcessedReversalFor(refTx.id);
       if (alreadyReversed) {
-        tx.reject(FailureCode.DuplicateReversal, wallet.balance, now);
-        events.push(
-          WagerTransactionRejected.from(tx, {
-            eventId: idGenerator.newId(),
-            correlationId,
-            causationId,
-            occurredAt: now,
-          }),
-        );
-        return { events };
+        return rejectWith(FailureCode.DuplicateReversal);
       }
     }
 
@@ -242,16 +177,7 @@ export async function applyWagerRulesUnderWalletLock(params: {
     if (tx.kind === WagerTransactionKind.Win) {
       const betReversed = await ctx.transactions.hasProcessedReversalFor(refTx.id);
       if (betReversed) {
-        tx.reject(FailureCode.ReferenceAlreadyReversed, wallet.balance, now);
-        events.push(
-          WagerTransactionRejected.from(tx, {
-            eventId: idGenerator.newId(),
-            correlationId,
-            causationId,
-            occurredAt: now,
-          }),
-        );
-        return { events };
+        return rejectWith(FailureCode.ReferenceAlreadyReversed);
       }
     }
   }
@@ -262,16 +188,7 @@ export async function applyWagerRulesUnderWalletLock(params: {
   switch (tx.kind) {
     case WagerTransactionKind.Bet: {
       if (!wallet.canCover(tx.money)) {
-        tx.reject(FailureCode.InsufficientFunds, wallet.balance, now);
-        events.push(
-          WagerTransactionRejected.from(tx, {
-            eventId: idGenerator.newId(),
-            correlationId,
-            causationId,
-            occurredAt: now,
-          }),
-        );
-        return { events };
+        return rejectWith(FailureCode.InsufficientFunds);
       }
 
       ledgerEntry = wallet.debit({
@@ -324,16 +241,7 @@ export async function applyWagerRulesUnderWalletLock(params: {
       } else {
         // §7.9: Reversal producing negative balance uses distinct REVERSAL_INSUFFICIENT_FUNDS
         if (!wallet.canCover(tx.money)) {
-          tx.reject(FailureCode.ReversalInsufficientFunds, wallet.balance, now);
-          events.push(
-            WagerTransactionRejected.from(tx, {
-              eventId: idGenerator.newId(),
-              correlationId,
-              causationId,
-              occurredAt: now,
-            }),
-          );
-          return { events };
+          return rejectWith(FailureCode.ReversalInsufficientFunds);
         }
         ledgerEntry = wallet.debit(
           {
@@ -357,42 +265,16 @@ export async function applyWagerRulesUnderWalletLock(params: {
   }
 
   events.push(
-    WagerTransactionProcessed.from(tx, wallet.balance.toJSON(), {
-      eventId: idGenerator.newId(),
-      correlationId,
-      causationId,
-      occurredAt: now,
-    }),
+    WagerTransactionProcessed.from(tx, wallet.balance.toJSON(), eventContext()),
   );
 
   if (ledgerEntry) {
     events.push(
-      WalletBalanceChanged.from(wallet, ledgerEntry, {
-        eventId: idGenerator.newId(),
-        correlationId,
-        causationId,
-        occurredAt: now,
-      }),
+      WalletBalanceChanged.from(wallet, ledgerEntry, eventContext()),
     );
   }
 
   return { ledgerEntry, events };
-}
-
-function isPgUniqueViolation(err: unknown): boolean {
-  if (typeof err === "object" && err !== null) {
-    if ("code" in err && (err as { code?: unknown }).code === "23505") {
-      return true;
-    }
-    if (
-      "cause" in err &&
-      typeof (err as { cause?: unknown }).cause === "object" &&
-      (err as { cause: { code?: unknown } | null }).cause?.code === "23505"
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /**
@@ -661,8 +543,8 @@ export class ProcessWagerTransactionUseCase {
       };
     });
     } catch (err: unknown) {
-      // Defense against cross-wallet simultaneous Idempotency-Key / externalTransactionId races (SQLSTATE 23505)
-      if (isPgUniqueViolation(err)) {
+      // Defense against cross-wallet simultaneous Idempotency-Key / externalTransactionId races
+      if (err instanceof UniqueConstraintViolationError) {
         const dupSource =
           input.channel === "sqs" ? "sqs_idempotency" : "http_idempotency";
 

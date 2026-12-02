@@ -3,13 +3,7 @@ import type { EntityManager } from "@mikro-orm/postgresql";
 import { WalletRepositoryPort } from "../../../application/ports/ports";
 import { Money, Wallet } from "../../../domain";
 import { WalletEntitySchema, WalletRecord } from "../schemas/persistence.schemas";
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function normalizeUuidOrNull(value: string): string | null {
-  const trimmed = value.trim().toLowerCase();
-  return UUID_REGEX.test(trimmed) ? trimmed : null;
-}
+import { normalizeUuidOrNull } from "./uuid";
 
 export class PgWalletRepository implements WalletRepositoryPort {
   public constructor(private readonly em: EntityManager) {}

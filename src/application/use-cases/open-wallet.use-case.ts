@@ -11,7 +11,11 @@ import {
   WalletBalanceChanged,
   WalletLedgerEntry,
 } from "../../domain";
-import { ConflictError, UnsupportedCurrencyError } from "../errors/application.errors";
+import {
+  ConflictError,
+  UniqueConstraintViolationError,
+  UnsupportedCurrencyError,
+} from "../errors/application.errors";
 import {
   ClockPort,
   IdGeneratorPort,
@@ -30,22 +34,6 @@ export interface OpenWalletOutput {
   playerId: string;
   balance: MoneyProps;
   version: number;
-}
-
-function isUniqueViolation(err: unknown): boolean {
-  if (typeof err === "object" && err !== null) {
-    if ("code" in err && (err as { code?: unknown }).code === "23505") {
-      return true;
-    }
-    if (
-      "cause" in err &&
-      typeof (err as { cause?: unknown }).cause === "object" &&
-      (err as { cause: { code?: unknown } | null }).cause?.code === "23505"
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /**
@@ -160,7 +148,7 @@ export class OpenWalletUseCase {
 
       return opened;
     } catch (err: unknown) {
-      if (isUniqueViolation(err)) {
+      if (err instanceof UniqueConstraintViolationError) {
         throw new ConflictError(
           "WALLET_ALREADY_EXISTS",
           `Wallet already exists for player '${playerId}' and currency '${initialMoney.currency}'`,

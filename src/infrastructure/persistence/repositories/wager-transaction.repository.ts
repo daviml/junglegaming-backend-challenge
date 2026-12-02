@@ -14,13 +14,7 @@ import {
   WagerTransactionEntitySchema,
   WagerTransactionRecord,
 } from "../schemas/persistence.schemas";
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function normalizeUuidOrNull(value: string): string | null {
-  const trimmed = value.trim().toLowerCase();
-  return UUID_REGEX.test(trimmed) ? trimmed : null;
-}
+import { normalizeUuidOrNull } from "./uuid";
 
 export class PgWagerTransactionRepository implements WagerTransactionRepositoryPort {
   public constructor(private readonly em: EntityManager) {}

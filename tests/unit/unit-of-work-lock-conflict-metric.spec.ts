@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { UniqueConstraintViolationError } from "../../src/application/errors/application.errors";
 import { MetricsService } from "../../src/infrastructure/observability/metrics.service";
 import type { DatabaseService } from "../../src/infrastructure/persistence/database.service";
 import {
@@ -86,9 +87,23 @@ describe("UnitOfWork — wagering_lock_conflicts_total counts only lock/serializ
   });
 
   it("rethrows non-transient errors untouched and does not count them", async () => {
-    const unique = pgError("23505");
-    const { metrics, thrown } = await runFailing(unique);
-    expect(thrown).toBe(unique);
+    const check = pgError("23514");
+    const { metrics, thrown } = await runFailing(check);
+    expect(thrown).toBe(check);
     expect(await lockConflictCount(metrics)).toBe(0);
+  });
+
+  it("translates unique violations (direct or wrapped in cause) to UniqueConstraintViolationError, never transient", async () => {
+    const direct = Object.assign(pgError("23505"), { constraint: "wager_tx_idempotency_uq" });
+    const wrapped = new Error("driver exception", { cause: direct });
+
+    for (const err of [direct, wrapped]) {
+      const { metrics, thrown } = await runFailing(err);
+      expect(thrown).toBeInstanceOf(UniqueConstraintViolationError);
+      expect(thrown).not.toBeInstanceOf(TransientDatabaseError);
+      expect((thrown as UniqueConstraintViolationError).constraint).toBe("wager_tx_idempotency_uq");
+      expect((thrown as UniqueConstraintViolationError).cause).toBe(err);
+      expect(await lockConflictCount(metrics)).toBe(0);
+    }
   });
 });
