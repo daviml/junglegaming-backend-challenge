@@ -56,7 +56,7 @@ export class ResolvePendingReferencesUseCase {
   ): Promise<ResolvePendingReferencesResult> {
     const now = this.clock.now();
 
-    // 1. Claim a batch of due PENDING_REFERENCE rows safely across N instances (`SKIP LOCKED` + lease)
+    // 1. Faz claim de um lote de PENDING_REFERENCE vencidas com segurança entre N instâncias (`SKIP LOCKED` + lease)
     const candidates = await this.unitOfWork.runInTransaction((ctx) =>
       ctx.transactions.claimDuePendingReferences({
         batchSize: options.batchSize,
@@ -70,7 +70,7 @@ export class ResolvePendingReferencesUseCase {
     let rescheduled = 0;
     let failed = 0;
 
-    // 2. Process each candidate in its own wallet-locked SQL transaction
+    // 2. Processa cada candidato em sua própria transação SQL com lock da carteira
     for (const candidate of candidates) {
       const startedAt = performance.now();
       const txId = candidate.transaction.id;
@@ -102,7 +102,7 @@ export class ResolvePendingReferencesUseCase {
             const nextAttempts = candidate.retryAttempts + 1;
             const ageSeconds = (now.getTime() - freshTx.createdAt.getTime()) / 1_000;
 
-            // Exhausted attempts or TTL -> terminal REJECTED(REFERENCE_NOT_FOUND) + Outbox event (§7.1)
+            // Tentativas ou TTL esgotados -> REJECTED(REFERENCE_NOT_FOUND) terminal + evento na Outbox (§7.1)
             if (nextAttempts >= options.maxAttempts || ageSeconds >= options.ttlSeconds) {
               freshTx.reject(FailureCode.ReferenceNotFound, wallet.balance, now);
               await ctx.transactions.save(freshTx);
@@ -161,7 +161,7 @@ export class ResolvePendingReferencesUseCase {
             return;
           }
 
-          // Reference is now terminal! Apply exact business rules under the wallet lock
+          // A referência já é terminal: aplica as regras de negócio sob o lock da carteira
           const { ledgerEntry, events } = await applyWagerRulesUnderWalletLock({
             tx: freshTx,
             wallet,

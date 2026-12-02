@@ -164,7 +164,7 @@ export class GetWagerTransactionUseCase {
         );
       }
 
-      // Anti-IDOR: a provider principal can never inspect another provider's transactions
+      // Anti-IDOR: um principal de provedor nunca consulta transações de outro provedor
       if (principal?.role === "provider" && principal.providerId !== tx.providerId) {
         throw new ResourceNotFoundError(
           "TRANSACTION_NOT_FOUND",

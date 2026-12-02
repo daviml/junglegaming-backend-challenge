@@ -23,8 +23,8 @@ import { PgWalletRepository } from "./repositories/wallet.repository";
  * `Idempotency-Key`): lock/concorrência, `statement_timeout` e indisponibilidade do servidor.
  * A classe `08xxx` (Connection Exception) é tratada por prefixo em `isTransientDatabaseFailure`.
  *
- * ATENÇÃO: violações de constraint (`23505`, `23503`, `23514`) e erros de dados
- * (`22001`, `22003`) NUNCA podem entrar aqui. `23505` é traduzido para
+ * Violações de constraint (`23505`, `23503`, `23514`) e erros de dados
+ * (`22001`, `22003`) não podem entrar aqui. `23505` é traduzido para
  * `UniqueConstraintViolationError`, que `ProcessWagerTransactionUseCase` usa para resolver
  * corridas cross-wallet de `Idempotency-Key`; um retry cego esconderia esse conflito.
  */

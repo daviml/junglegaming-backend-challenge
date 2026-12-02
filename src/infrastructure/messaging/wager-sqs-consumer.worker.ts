@@ -92,7 +92,7 @@ function isPermanentError(err: unknown): { permanent: boolean; reason: string } 
  * Consumidor assíncrono de `wager-transactions.fifo` (§10):
  * - Reutiliza `ProcessWagerTransactionUseCase`;
  * - Deduplica via `inbox_messages` `(consumerName, messageId)` na mesma transação SQL;
- * - Faz `DeleteMessage` (`ack`) estritamente APÓS o commit;
+ * - Faz `DeleteMessage` (`ack`) estritamente após o commit;
  * - Erros permanentes ou com tentativas esgotadas vão explicitamente para `wager-transactions-dlq.fifo`;
  * - Erros transitórios aplicam backoff em `VisibilityTimeout`;
  * - Em `SIGTERM`, aguarda a mensagem em voo e devolve visibilidade (`0s`) das não iniciadas.
@@ -174,7 +174,7 @@ export class WagerSqsConsumerWorker
     for (let idx = 0; idx < messages.length; idx++) {
       const msg = messages[idx]!;
 
-      // On SIGTERM, immediately release visibility of not-yet-started messages in batch (§10)
+      // No SIGTERM, libera imediatamente a visibilidade das mensagens do lote ainda não iniciadas (§10)
       if (this.stopping) {
         if (msg.ReceiptHandle) {
           await this.sqs
@@ -237,7 +237,7 @@ export class WagerSqsConsumerWorker
 
           CorrelationContext.enrich({ transactionId: outcome.transactionId });
 
-          // Optional deterministic fault-injection hook strictly for test crash scenarios (§13.5)
+          // Gancho opcional e determinístico de injeção de falha, restrito aos cenários de crash dos testes (§13.5)
           if (hooks?.afterCommitBeforeAck) {
             await hooks.afterCommitBeforeAck();
           }
@@ -254,7 +254,7 @@ export class WagerSqsConsumerWorker
             process.kill(process.pid, "SIGKILL");
           }
 
-          // ACK strictly AFTER SQL commit succeeded (§10)
+          // ACK estritamente após o commit SQL bem-sucedido (§10)
           if (receiptHandle) {
             await this.sqs.deleteMessage(commandsQueueUrl, receiptHandle);
           }
@@ -292,7 +292,7 @@ export class WagerSqsConsumerWorker
         return;
       }
 
-      // Transient error: schedule backoff via VisibilityTimeout and do NOT ack (§10)
+      // Erro transitório: agenda backoff via VisibilityTimeout e não faz ack (§10)
       this.metrics.retriesTotal.inc({
         component: "sqs_consumer",
         reason: classification.reason,

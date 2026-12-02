@@ -46,7 +46,7 @@ export class SystemCheckupService {
       await txEm.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await txEm.execute(`SET LOCAL statement_timeout = '${env.DB_STATEMENT_TIMEOUT_MS}ms'`);
 
-      // 1. Global Wallet vs Ledger Balance Parity
+      // 1. Paridade global entre saldo das carteiras e ledger
       const parityRows = await txEm.execute<Array<{ divergent_count: string; total_wallets: string }>>(
         `WITH ledger_totals AS (
            SELECT wallet_id,
@@ -75,7 +75,7 @@ export class SystemCheckupService {
         details: { totalWallets, divergentWallets },
       });
 
-      // 2. Ledger Chain Continuity & Tail Parity (balance_before == prev.balance_after & latest == wallets)
+      // 2. Continuidade da cadeia do ledger e paridade da cauda (balance_before == prev.balance_after e última entrada == wallets)
       const chainRows = await txEm.execute<Array<{ broken_links: string }>>(
         `WITH ordered AS (
            SELECT wallet_id,
@@ -118,7 +118,7 @@ export class SystemCheckupService {
         details: { brokenLinks, tailMismatches },
       });
 
-      // 3. Transaction vs Ledger Coverage + Stuck PENDING / FAILED Transactions
+      // 3. Cobertura transação × ledger + transações PENDING / FAILED presas
       const txCoverageRows = await txEm.execute<
         Array<{
           processed_without_ledger: string;
@@ -158,7 +158,7 @@ export class SystemCheckupService {
         details: { processedWithoutLedger, stuckPendingCount, failedCount },
       });
 
-      // 4. Expired PENDING_REFERENCE transactions
+      // 4. Transações PENDING_REFERENCE expiradas
       const stuckRows = await txEm.execute<Array<{ expired_count: string; active_pending_count: string }>>(
         `SELECT COUNT(*) FILTER (WHERE EXTRACT(EPOCH FROM (NOW() - created_at)) > ?)::text AS expired_count,
                 COUNT(*)::text AS active_pending_count
@@ -174,7 +174,7 @@ export class SystemCheckupService {
         details: { activePending, expiredPending, ttlSeconds: env.PENDING_REF_TTL_SECONDS },
       });
 
-      // 5. Outbox Lag, Pending Event Count & Quarantined Lanes
+      // 5. Lag da Outbox, contagem de eventos pendentes e lanes em quarentena
       const outboxRows = await txEm.execute<
         Array<{
           pending_count: string;
@@ -215,7 +215,7 @@ export class SystemCheckupService {
         },
       });
 
-      // 6. Stale Unprocessed Inbox Messages
+      // 6. Mensagens da Inbox não processadas há tempo demais
       const inboxRows = await txEm.execute<Array<{ stale_unprocessed_count: string }>>(
         `SELECT COUNT(*)::text AS stale_unprocessed_count
            FROM inbox_messages
@@ -233,7 +233,7 @@ export class SystemCheckupService {
 
     // SQS fica FORA da transação para não segurar conexão do pool durante I/O HTTP.
 
-    // 7. SQS Dead Letter Queue Depth (visible + in-flight)
+    // 7. Profundidade da DLQ do SQS (visíveis + em voo)
     let visibleMessages = 0;
     let inFlightMessages = 0;
     let dlqMessages = 0;

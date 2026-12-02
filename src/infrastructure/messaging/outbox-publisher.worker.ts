@@ -92,7 +92,7 @@ export class OutboxPublisherWorker
       return { claimed: 0, published: 0, retried: 0 };
     }
 
-    // Group by walletId (`aggregateId`): parallel across wallets, strictly sequential per wallet!
+    // Agrupa por walletId (`aggregateId`): paralelo entre carteiras, estritamente sequencial por carteira.
     const lanes = new Map<string, OutboxMessage[]>();
     for (const msg of claimedMessages) {
       const lane = lanes.get(msg.aggregateId);
@@ -161,7 +161,7 @@ export class OutboxPublisherWorker
               });
             }
 
-            // Stop publishing subsequent events for this wallet so order is never violated!
+            // Interrompe a publicação dos eventos seguintes desta carteira para nunca violar a ordem.
             break;
           }
         }
@@ -198,7 +198,7 @@ export class OutboxPublisherWorker
         .getOrm()
         .em.fork()
         .execute<Array<{ max_lag_seconds: string }>>(
-          // Keep quarantined (max-attempts) messages in the lag so it stays elevated until resolved.
+          // Mantém no lag as mensagens em quarentena (máximo de tentativas) para que ele siga alto até a resolução.
           `SELECT COALESCE(MAX(EXTRACT(EPOCH FROM (NOW() - occurred_at))), 0)::text AS max_lag_seconds
              FROM outbox_messages
             WHERE published_at IS NULL`,
@@ -206,7 +206,7 @@ export class OutboxPublisherWorker
       const lag = Math.max(0, Number(rows[0]?.max_lag_seconds ?? "0"));
       this.metrics.outboxLagSeconds.set(lag);
     } catch {
-      // Ignore transient lag metric query errors during shutdown
+      // Ignora erros transitórios da consulta da métrica de lag durante o shutdown
     }
   }
 

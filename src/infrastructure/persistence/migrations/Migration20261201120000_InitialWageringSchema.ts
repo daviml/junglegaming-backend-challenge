@@ -150,7 +150,7 @@ export class Migration20261201120000_InitialWageringSchema extends Migration {
         WHERE published_at IS NULL;
     `);
 
-    // 1. Guard terminal status & immutable attributes on wager_transactions
+    // 1. Protege status terminal e atributos imutáveis em wager_transactions
     this.addSql(`
       CREATE OR REPLACE FUNCTION fn_guard_wager_transaction_lifecycle()
       RETURNS TRIGGER
@@ -200,7 +200,7 @@ export class Migration20261201120000_InitialWageringSchema extends Migration {
         EXECUTE FUNCTION fn_guard_wager_transaction_lifecycle();
     `);
 
-    // 2. Append-only protection on wallet_ledger_entries
+    // 2. Proteção append-only em wallet_ledger_entries
     this.addSql(`
       CREATE OR REPLACE FUNCTION fn_forbid_ledger_mutation()
       RETURNS TRIGGER
@@ -223,7 +223,7 @@ export class Migration20261201120000_InitialWageringSchema extends Migration {
         EXECUTE FUNCTION fn_forbid_ledger_mutation();
     `);
 
-    // 3. Chain continuity & forbidden non-balance ledger entries before insert
+    // 3. Continuidade da cadeia e bloqueio de lançamentos sem efeito no saldo antes do insert
     this.addSql(`
       CREATE OR REPLACE FUNCTION fn_verify_ledger_chain_before_insert()
       RETURNS TRIGGER
@@ -289,7 +289,7 @@ export class Migration20261201120000_InitialWageringSchema extends Migration {
         EXECUTE FUNCTION fn_verify_ledger_chain_before_insert();
     `);
 
-    // 4. Deferred COMMIT-time parity check: wallets.(balance, version) == latest ledger entry
+    // 4. Checagem de paridade adiada para o COMMIT: wallets.(balance, version) == última entrada do ledger
     this.addSql(`
       CREATE OR REPLACE FUNCTION fn_assert_wallet_ledger_parity_at_commit()
       RETURNS TRIGGER

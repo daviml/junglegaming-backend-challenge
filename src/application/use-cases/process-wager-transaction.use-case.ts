@@ -98,17 +98,17 @@ export async function applyWagerRulesUnderWalletLock(params: {
     return { events };
   };
 
-  // 1. Player ownership validation
+  // 1. Validação de posse do jogador
   if (wallet.playerId !== tx.playerId) {
     return rejectWith(FailureCode.WalletPlayerMismatch);
   }
 
-  // 2. Currency match validation
+  // 2. Validação de moeda
   if (wallet.currency !== tx.money.currency) {
     return rejectWith(FailureCode.CurrencyMismatch);
   }
 
-  // 3. Reference resolution & invariants (REFUND, ROLLBACK, or WIN with explicit reference)
+  // 3. Resolução da referência e invariantes (REFUND, ROLLBACK ou WIN com referência explícita)
   let refTx: WagerTransaction | null = null;
   if (tx.referenceExternalTransactionId) {
     refTx = await ctx.transactions.findByProviderAndExternalId(
@@ -126,7 +126,7 @@ export async function applyWagerRulesUnderWalletLock(params: {
       return rejectWith(FailureCode.ReferenceNotFound);
     }
 
-    // §7.2: Reference must belong to same provider, player, wallet, currency and round
+    // §7.2: a referência precisa ser do mesmo provedor, jogador, carteira, moeda e rodada
     const sameContext =
       refTx.providerId === tx.providerId &&
       refTx.playerId === tx.playerId &&
@@ -138,7 +138,7 @@ export async function applyWagerRulesUnderWalletLock(params: {
       return rejectWith(FailureCode.ReferenceContextMismatch);
     }
 
-    // §7.3: Valid referenced kind
+    // §7.3: tipo referenciado válido
     const validKind =
       (tx.kind === WagerTransactionKind.Win && refTx.kind === WagerTransactionKind.Bet) ||
       (tx.kind === WagerTransactionKind.Loss && refTx.kind === WagerTransactionKind.Bet) ||
@@ -152,12 +152,12 @@ export async function applyWagerRulesUnderWalletLock(params: {
       return rejectWith(FailureCode.InvalidReferenceKind);
     }
 
-    // Referenced transaction must be PROCESSED
+    // A transação referenciada precisa estar PROCESSED
     if (refTx.status !== WagerTransactionStatus.Processed) {
       return rejectWith(FailureCode.ReferenceNotProcessed);
     }
 
-    // Reversal rules (§7.4 & §7.5)
+    // Regras de estorno (§7.4 e §7.5)
     if (
       tx.kind === WagerTransactionKind.Refund ||
       tx.kind === WagerTransactionKind.Rollback
@@ -172,8 +172,8 @@ export async function applyWagerRulesUnderWalletLock(params: {
       }
     }
 
-    // A WIN settles a BET; once that BET was refunded/rolled back the round is void and
-    // crediting a payout on top of the returned stake would pay the player twice.
+    // Um WIN liquida uma BET; se essa BET já foi estornada (REFUND/ROLLBACK), a rodada está anulada e
+    // creditar o prêmio sobre a aposta devolvida pagaria o jogador duas vezes.
     if (tx.kind === WagerTransactionKind.Win) {
       const betReversed = await ctx.transactions.hasProcessedReversalFor(refTx.id);
       if (betReversed) {
@@ -182,7 +182,7 @@ export async function applyWagerRulesUnderWalletLock(params: {
     }
   }
 
-  // 4. Financial movement & ledger entry generation
+  // 4. Movimentação financeira e geração do lançamento no ledger
   let ledgerEntry: WalletLedgerEntry | undefined;
 
   switch (tx.kind) {
@@ -213,7 +213,7 @@ export async function applyWagerRulesUnderWalletLock(params: {
     }
 
     case WagerTransactionKind.Loss: {
-      // §6.2, §6.4 & §11: LOSS does not alter balance, version or ledger!
+      // §6.2, §6.4 e §11: LOSS não altera saldo, versão nem ledger.
       tx.markProcessed(refTx?.id, wallet.balance, now);
       break;
     }
@@ -239,7 +239,7 @@ export async function applyWagerRulesUnderWalletLock(params: {
           occurredAt: now,
         });
       } else {
-        // §7.9: Reversal producing negative balance uses distinct REVERSAL_INSUFFICIENT_FUNDS
+        // §7.9: estorno que deixaria saldo negativo usa o código próprio REVERSAL_INSUFFICIENT_FUNDS
         if (!wallet.canCover(tx.money)) {
           return rejectWith(FailureCode.ReversalInsufficientFunds);
         }
@@ -332,7 +332,7 @@ export class ProcessWagerTransactionUseCase {
     const money = Money.from(input.money);
     const normalizedWalletId = input.walletId.trim().toLowerCase();
 
-    // Canonical business-only payload hash (§9 line 504)
+    // Hash canônico só do payload de negócio (§9)
     const payloadHash = computePayloadHash({
       providerId: input.providerId,
       externalTransactionId: input.externalTransactionId,
@@ -352,7 +352,7 @@ export class ProcessWagerTransactionUseCase {
     let result: ProcessWagerTransactionOutput;
     try {
       result = await this.unitOfWork.runInTransaction(async (ctx) => {
-      // 1. Optional SQS persistent Inbox deduplication
+      // 1. Deduplicação persistente opcional pela Inbox do SQS
       if (input.inboxEnvelope) {
         const inboxMsg = InboxMessage.receive({
           consumerName: input.inboxEnvelope.consumerName,
@@ -402,11 +402,11 @@ export class ProcessWagerTransactionUseCase {
         }
       }
 
-      // 2. Pessimistic lock on target wallet (`SELECT ... FOR UPDATE`)
-      // Serializes all concurrent operations & retries targeting this wallet across N instances!
+      // 2. Lock pessimista na carteira alvo (`SELECT ... FOR UPDATE`)
+      // Serializa todas as operações e retries concorrentes nesta carteira entre N instâncias.
       const wallet = await ctx.wallets.findByIdForUpdate(normalizedWalletId);
       if (!wallet) {
-        // Before throwing 404, still verify if this exact Idempotency-Key already existed on another valid wallet
+        // Antes de lançar 404, verifica se esta mesma Idempotency-Key já existe em outra carteira válida
         const existingByKey = await ctx.transactions.findByProviderAndIdempotencyKey(
           input.providerId,
           idempotencyKey,
@@ -428,7 +428,7 @@ export class ProcessWagerTransactionUseCase {
         );
       }
 
-      // 3. Persistent idempotency evaluation under the wallet lock
+      // 3. Avaliação persistente de idempotência sob o lock da carteira
       const dupSource =
         input.channel === "sqs" ? "sqs_idempotency" : "http_idempotency";
 
@@ -477,7 +477,7 @@ export class ProcessWagerTransactionUseCase {
         );
       }
 
-      // 4. Instantiate and apply business rules
+      // 4. Instancia e aplica as regras de negócio
       const tx = WagerTransaction.create({
         id: this.idGenerator.newId(),
         providerId: input.providerId,
@@ -505,7 +505,7 @@ export class ProcessWagerTransactionUseCase {
         allowPendingReference: true,
       });
 
-      // 5. Persist transaction, wallet update, immutable ledger, outbox and inbox atomically
+      // 5. Persiste transação, atualização da carteira, ledger imutável, outbox e inbox de forma atômica
       await ctx.transactions.insert(tx);
 
       if (ledgerEntry) {
@@ -525,7 +525,7 @@ export class ProcessWagerTransactionUseCase {
         );
       }
 
-      // 6. Nudge out-of-order dependent transactions waiting on this externalTransactionId
+      // 6. Acorda transações dependentes fora de ordem que aguardam este externalTransactionId
       if (tx.isTerminal()) {
         await ctx.transactions.nudgePendingDependents(
           tx.providerId,
@@ -543,7 +543,7 @@ export class ProcessWagerTransactionUseCase {
       };
     });
     } catch (err: unknown) {
-      // Defense against cross-wallet simultaneous Idempotency-Key / externalTransactionId races
+      // Defesa contra corridas simultâneas de Idempotency-Key / externalTransactionId entre carteiras
       if (err instanceof UniqueConstraintViolationError) {
         const dupSource =
           input.channel === "sqs" ? "sqs_idempotency" : "http_idempotency";
