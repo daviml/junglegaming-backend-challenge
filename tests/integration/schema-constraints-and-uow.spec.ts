@@ -476,6 +476,38 @@ describe("Phase 2 — PostgreSQL Schema Constraints, Deferred Triggers & UnitOfW
       ),
     ).rejects.toThrow(/cannot produce a ledger entry/i);
 
+    // (C6b) Non-terminal PENDING_REFERENCE transaction cannot produce a ledger entry either:
+    // the trigger accepts only PROCESSED, so intermediate states never move balance.
+    const pendingTxId = randomUUID();
+    await uow.runInTransaction(async (ctx) => {
+      const pending = WagerTransaction.create({
+        id: pendingTxId,
+        providerId: "provider-a",
+        externalTransactionId: `pend:${pendingTxId}`,
+        idempotencyKey: `pend:${pendingTxId}`,
+        payloadHash: "sha256:pend",
+        walletId,
+        playerId,
+        roundId: "r-guard",
+        gameId: "g-guard",
+        kind: WagerTransactionKind.Win,
+        money: Money.from({ amount: "10.00", currency: "BRL" }),
+        referenceExternalTransactionId: `missing-bet:${pendingTxId}`,
+      });
+      pending.markPendingReference(Money.from({ amount: "60.00", currency: "BRL" }));
+      await ctx.transactions.insert(pending);
+    });
+
+    await expect(
+      rawRun((em) =>
+        em.execute(
+          `INSERT INTO wallet_ledger_entries (id, wallet_id, wallet_version, transaction_id, direction, currency, amount, balance_before, balance_after)
+           VALUES (?, ?, 3, ?, 'CREDIT', 'BRL', 10.00, 60.00, 70.00)`,
+          [randomUUID(), walletId, pendingTxId],
+        ),
+      ),
+    ).rejects.toThrow(/cannot produce a ledger entry/i);
+
     // (C7) Single reversal partial unique index: REFUND succeeds once, second reversal (ROLLBACK) on same BET fails!
     const refundTxId = randomUUID();
     await uow.runInTransaction(async (ctx) => {

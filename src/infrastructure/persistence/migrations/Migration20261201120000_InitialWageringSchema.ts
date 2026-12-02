@@ -240,7 +240,9 @@ export class Migration20261201120000_InitialWageringSchema extends Migration {
           FROM wager_transactions
           WHERE id = NEW.transaction_id;
 
-        IF v_tx_kind = 'LOSS' OR v_tx_status IN ('REJECTED', 'FAILED') THEN
+        -- Só transação PROCESSED (e nunca LOSS) movimenta saldo. A lista é positiva para que
+        -- um estado novo ou intermediário (PENDING, PENDING_REFERENCE) não escape da regra.
+        IF v_tx_kind = 'LOSS' OR v_tx_status IS DISTINCT FROM 'PROCESSED' THEN
           RAISE EXCEPTION 'Transaction % (kind=%, status=%) cannot produce a ledger entry',
             NEW.transaction_id, v_tx_kind, v_tx_status
             USING ERRCODE = '23514';

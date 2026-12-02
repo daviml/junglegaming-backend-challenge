@@ -65,6 +65,9 @@ export class ResolvePendingReferencesUseCase {
     for (const candidate of candidates) {
       const startedAt = performance.now();
       const txId = candidate.transaction.id;
+      // Worker não tem request de origem: o correlationId é derivado da transação, estável
+      // entre tentativas, e propagado nos eventos, logs e métricas deste candidato (§12).
+      const correlationId = `pending-ref:${txId}`;
 
       try {
         await this.unitOfWork.runInTransaction(async (ctx) => {
@@ -97,7 +100,7 @@ export class ResolvePendingReferencesUseCase {
 
               const rejectedEvent = WagerTransactionRejected.from(freshTx, {
                 eventId: this.idGenerator.newId(),
-                correlationId: `pending-ref:${freshTx.id}`,
+                correlationId,
                 occurredAt: now,
               });
               await ctx.outbox.insertMany([OutboxMessage.enqueue(rejectedEvent)]);
@@ -110,6 +113,7 @@ export class ResolvePendingReferencesUseCase {
                 durationSeconds: (performance.now() - startedAt) / 1_000,
               });
               this.observability.info("Pending reference transaction resolved", {
+                correlationId,
                 transactionId: freshTx.id,
                 externalTransactionId: freshTx.externalTransactionId,
                 providerId: freshTx.providerId,
@@ -139,6 +143,17 @@ export class ResolvePendingReferencesUseCase {
               component: "pending_reference_worker",
               reason: "reference_not_yet_available",
             });
+            this.observability.info("Pending reference transaction rescheduled", {
+              correlationId,
+              transactionId: freshTx.id,
+              externalTransactionId: freshTx.externalTransactionId,
+              providerId: freshTx.providerId,
+              walletId: freshTx.walletId,
+              kind: freshTx.kind,
+              retryAttempts: nextAttempts,
+              nextAttemptAt: nextAttemptAt.toISOString(),
+              channel: "worker",
+            });
             rescheduled += 1;
             return;
           }
@@ -150,7 +165,7 @@ export class ResolvePendingReferencesUseCase {
             ctx,
             idGenerator: this.idGenerator,
             now,
-            correlationId: `pending-ref:${freshTx.id}`,
+            correlationId,
             allowPendingReference: false,
           });
 
@@ -187,6 +202,7 @@ export class ResolvePendingReferencesUseCase {
             durationSeconds: (performance.now() - startedAt) / 1_000,
           });
           this.observability.info("Pending reference transaction resolved", {
+            correlationId,
             transactionId: freshTx.id,
             externalTransactionId: freshTx.externalTransactionId,
             providerId: freshTx.providerId,
@@ -206,7 +222,7 @@ export class ResolvePendingReferencesUseCase {
           reason: "candidate_processing_error",
         });
         this.observability.error("Failed to resolve pending reference candidate", {
-          correlationId: `pending-ref:${txId}`,
+          correlationId,
           transactionId: txId,
           walletId: candidate.transaction.walletId,
           providerId: candidate.transaction.providerId,

@@ -38,6 +38,21 @@ const PG_TRANSIENT_SQLSTATES = new Set([
   "57P03", // cannot_connect_now
 ]);
 
+/**
+ * Subconjunto de `PG_TRANSIENT_SQLSTATES` que representa conflito real de lock/serialização.
+ * Só estes alimentam `wagering_lock_conflicts_total`: queda de conexão, pool esgotado ou
+ * `statement_timeout` (`57014`) continuam virando `503`, mas não inflam a métrica de contenção.
+ */
+const PG_LOCK_CONFLICT_SQLSTATES = new Set([
+  "55P03", // lock_not_available (lock_timeout)
+  "40P01", // deadlock_detected
+  "40001", // serialization_failure
+]);
+
+export function isLockConflictSqlState(code: string | undefined): boolean {
+  return code !== undefined && PG_LOCK_CONFLICT_SQLSTATES.has(code);
+}
+
 /** Códigos de erro de rede/sistema operacional e de drivers PG (pg / postgres.js). */
 const NETWORK_TRANSIENT_CODES = new Set([
   "ECONNREFUSED",
@@ -185,7 +200,9 @@ export class MikroOrmUnitOfWork implements UnitOfWorkPort {
       }
       const classification = isTransientDatabaseFailure(err);
       if (classification.transient) {
-        this.metrics.lockConflictsTotal.inc({ operation: "unit_of_work" });
+        if (isLockConflictSqlState(classification.code)) {
+          this.metrics.lockConflictsTotal.inc({ operation: "unit_of_work" });
+        }
         throw new TransientDatabaseError(
           err instanceof Error ? err.message : "Transient database unavailability or timeout",
           classification.code,
