@@ -621,15 +621,19 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
   });
 
   it("refuses AUTH_MODE=noop in production without override and requires AUTH_AUDIENCE in jwks mode", () => {
+    const prodDatabaseUrl = "postgresql://prod_user:prod_pass@db.internal:5432/wagering_db";
+
     expect(() =>
       loadAppEnv({
         NODE_ENV: "production",
+        DATABASE_URL: prodDatabaseUrl,
         AUTH_MODE: "noop",
       }),
     ).toThrow(/ALLOW_INSECURE_NOOP_AUTH=true/);
 
     const overridden = loadAppEnv({
       NODE_ENV: "production",
+      DATABASE_URL: prodDatabaseUrl,
       AUTH_MODE: "noop",
       ALLOW_INSECURE_NOOP_AUTH: "true",
     });
@@ -639,11 +643,22 @@ describe("Phase 4 — HTTP REST API, Semantic Status Codes & OIDC/JWKS Anti-IDOR
     expect(() =>
       loadAppEnv({
         NODE_ENV: "production",
+        DATABASE_URL: prodDatabaseUrl,
         AUTH_MODE: "jwks",
         AUTH_JWKS_URI: "http://127.0.0.1:8081/certs",
         AUTH_ISSUER: "http://127.0.0.1:8081/realms/wagering",
       }),
     ).toThrow(/AUTH_AUDIENCE/);
+  });
+
+  it("requires explicit DATABASE_URL when NODE_ENV=production", () => {
+    expect(() =>
+      loadAppEnv({
+        NODE_ENV: "production",
+        AUTH_MODE: "noop",
+        ALLOW_INSECURE_NOOP_AUTH: "true",
+      }),
+    ).toThrow(/DATABASE_URL must be explicitly provided/);
   });
 
   async function withJwksApp<T>(

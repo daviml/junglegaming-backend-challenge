@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: wagering_secret
       POSTGRES_DB: wagering_db
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U wagering -d wagering_db"]
       interval: 3s
@@ -20,7 +20,7 @@ services:
     image: ministackorg/ministack:latest
     container_name: jg-wagering-ministack
     ports:
-      - "4566:4566"
+      - "127.0.0.1:4566:4566"
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 4566 || exit 1"]
       interval: 3s
@@ -136,7 +136,7 @@ services:
     image: nginx:1.27-alpine
     container_name: jg-wagering-lb
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:

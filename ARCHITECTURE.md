@@ -125,6 +125,8 @@ stateDiagram-v2
     PENDING_REFERENCE --> REJECTED: Violação ou TTL/MaxAttempts esgotado (Terminal)
 ```
 
+> **Papel do estado `FAILED` (§6.3):** O estado terminal `FAILED` integra o modelo de domínio exigido pelo §6.3 para registrar defeitos permanentes auditáveis pós-registro (via `WagerTransaction.fail(...)`). Já falhas transitórias ou de infraestrutura ocorridas **antes do `COMMIT`** (queda de banco, pool esgotado, `lock_timeout` ou `statement_timeout`) disparam *rollback* atômico completo no PostgreSQL e respondem `503 Service Unavailable` no HTTP (com `Retry-After: 1`) ou *retry* com *backoff* na fila SQS, sem gravar linhas residuais.
+
 ### Taxonomia de `FailureCode` (§7.2)
 
 | `FailureCode` | Quando ocorre | Ação recomendada ao provedor |
@@ -174,8 +176,8 @@ stateDiagram-v2
 ## 6. Segurança em Profundidade e `SystemCheckupService`
 
 1. **Borda Nginx:** Limite de corpo (`32k`), ocultação de versão (`server_tokens off`), bloqueio externo de `/metrics` (`403`), *rate limiting* dedicado em reconciliação e respostas de erro da borda (`429`, `502`, `503`, `504`) padronizadas em JSON.
-2. **Aplicação:** Catraca *deny-by-default* (`APP_GUARD`), validação `zod` `.strict()`, normalização de UUIDs e redação automática de tokens e valores monetários nos logs (`pino` `redact`, provado em `tests/unit/observability-redaction.spec.ts`).
-3. **Containers:** Build multi-stage enxuto em Alpine atualizado rodando sob usuário não-privilegiado (`uid=1000(bun)`) com `dumb-init`.
+2. **Aplicação (RBAC + OAuth2 Scopes + Fail-Closed):** Catraca global *deny-by-default* (`APP_GUARD`), validação `zod` `.strict()`, normalização de UUIDs, headers defensivos (`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`) e redação automática de tokens, cookies e valores monetários nos logs (`pino` `redact`, provado em `tests/unit/observability-redaction.spec.ts`). A autorização combina papéis (`provider`, `backoffice`) com escopos granulares OAuth2 (`wallets:write`, `wallets:read`, `wagering:write`, `wagering:read`, `ops:reconcile` e super-escopo `ops:backoffice`) de forma *fail-closed*; os endpoints `GET /wallets/:walletId` e `GET /wallets/:walletId/ledger` são restritos exclusivamente a `backoffice` com escopo `wallets:read` (evitando IDOR cross-provider).
+3. **Containers:** Build multi-stage enxuto em Alpine atualizado (`bun install --frozen-lockfile --production`) rodando sob usuário não-privilegiado (`uid=1000(bun)`) com `dumb-init`, portas de infraestrutura vinculadas a `127.0.0.1` no `docker-compose.yml` e probe HTTP opcional (`WORKER_HEALTH_PORT`) para instâncias dedicadas de workers.
 4. **Diagnóstico Contínuo (`SystemCheckupService` — `/ops/checkup` e `bun run checkup`):** Verifica globalmente em milissegundos (1) paridade `wallets.balance == Σ(ledger)` em todas as carteiras, (2) continuidade da cadeia de versões no ledger, (3) SLA de `PENDING_REFERENCE`, (4) *lag* da Outbox e (5) profundidade da DLQ no SQS.
 
 ---
@@ -185,3 +187,6 @@ stateDiagram-v2
 - **Escala Decimal Fixa (`2` casas):** Atende moedas de centavos (`BRL`, `USD`, `EUR`), conforme escopo da §6.1. Para suporte global completo (ex.: `JPY` com `0` casas ou `KWD` com `3` casas), a evolução natural é parametrizar a escala pela tabela ISO-4217 e `NUMERIC(20, 4)`.
 - **Limite Físico de 1 *Hot Wallet* Síncrona:** Como cada mutação serializa no lock de linha do PostgreSQL, a vazão máxima de **uma única carteira quente** via HTTP é limitada por `1 / lock_hold_time` (~100–140 TPS localmente). No canal SQS, uma evolução de alta escala é agrupar múltiplas mensagens da mesma carteira recebidas num lote em uma única transação SQL.
 - **Particionamento e Retenção:** Em produção contínua (dezenas de milhões de apostas/mês), `wallet_ledger_entries` e `wager_transactions` devem usar particionamento declarativo mensal no PostgreSQL, e `outbox_messages` / `inbox_messages` já processadas devem ter *job* de expurgo/arquivamento após a janela de retenção.
+- **Janela de `VisibilityTimeout` em lotes SQS:** Lotes de até 10 mensagens são processados sequencialmente sob `VisibilityTimeout = 30s` (com `statement_timeout = 5s` e `lock_timeout = 2s`); caso um lote extremo exceda 30s e haja reentrega, `inbox_messages` + lock pessimista por carteira impedem qualquer duplicidade financeira, sendo a evolução natural um *heartbeat* (`ChangeMessageVisibility`) por mensagem.
+- **`WIN` sem transação referenciada e Reversão Única:** `WIN` sem referência é suportado intencionalmente para prêmios promocionais/jackpots (§7.3), e a reversão única por transação (`wager_tx_single_reversal_uq`) protege contra dupla devolução (`REFUND` + `ROLLBACK` sobre a mesma `BET`).
+- **UUIDv7 em Escala Bilionária:** Migrar PKs UUIDv4 para `Bun.randomUUIDv7()` ordenado no tempo junto ao particionamento mensal para reduzir *page splits* em B-Tree.

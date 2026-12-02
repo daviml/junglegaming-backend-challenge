@@ -2,7 +2,7 @@
 FROM oven/bun:1-alpine AS deps
 WORKDIR /app
 COPY package.json bun.lock* ./
-RUN bun install --frozen-lockfile || bun install
+RUN bun install --frozen-lockfile --production
 
 FROM oven/bun:1-alpine AS runtime
 RUN apk --no-cache upgrade && apk add --no-cache dumb-init curl

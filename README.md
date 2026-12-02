@@ -126,7 +126,7 @@ Todos os testes de integração e concorrência executam contra **PostgreSQL e S
 
 ## 5. API HTTP e Exemplos Práticos (`cURL`)
 
-> **Nota sobre Autenticação (`AUTH_MODE`):** Por padrão no `.env.example` e no `docker-compose.yml`, `AUTH_MODE=noop` está habilitado para facilitar a avaliação imediata dos fluxos financeiros (aceitando requisições diretas ou `Authorization: Bearer provider:provider-a` para simular isolamento por provedor). Para validação OIDC real via JWKS (Keycloak/Zitadel), basta definir `AUTH_MODE=jwks`, `AUTH_JWKS_URI` e `AUTH_ISSUER`. Veja detalhes na seção 2 de [`ARCHITECTURE.md`](./ARCHITECTURE.md).
+> **Nota sobre Autenticação (`AUTH_MODE`):** Por padrão no `.env.example` e no `docker-compose.yml`, `AUTH_MODE=noop` está habilitado para facilitar a avaliação imediata dos fluxos financeiros (aceitando requisições sem header ou `Authorization: Bearer backoffice` para operações de backoffice — incluindo criação/leitura de carteiras e `/ledger` — e `Authorization: Bearer provider:provider-a` para simular isolamento por provedor em `/wagering/transactions`). Em containers com `NODE_ENV=production`, `AUTH_MODE=noop` exige o opt-in explícito `ALLOW_INSECURE_NOOP_AUTH=true` (já configurado no `docker-compose.yml` apenas para o modo demo local) e `DATABASE_URL` explícita. Para validação OIDC real via JWKS (Keycloak/Zitadel), basta definir `AUTH_MODE=jwks`, `AUTH_JWKS_URI`, `AUTH_ISSUER` e `AUTH_AUDIENCE`. Veja detalhes na seção 2 de [`ARCHITECTURE.md`](./ARCHITECTURE.md).
 
 Assumindo `BASE_URL=http://localhost:8080` (via Docker Compose) ou `http://localhost:3000` (local):
 
@@ -163,11 +163,13 @@ curl -i -X POST http://localhost:8080/wagering/transactions \
 
 ### 5.3 Consultar Carteira, Extrato (*Ledger*) e Transações
 
+> **RBAC:** `GET /wallets/:walletId` e `GET /wallets/:walletId/ledger` exigem papel `backoffice` com escopo `wallets:read` (no modo `noop`, envie sem header ou com `-H "Authorization: Bearer backoffice"`).
+
 ```bash
-# Saldo materializado e versão atual da carteira
+# Saldo materializado e versão atual da carteira (backoffice)
 curl -s http://localhost:8080/wallets/<WALLET_ID>
 
-# Extrato imutável paginado por cursor opaco
+# Extrato imutável paginado por cursor opaco (backoffice)
 curl -s "http://localhost:8080/wallets/<WALLET_ID>/ledger?limit=50"
 
 # Consulta de transação por ID interno ou por chave externa do provedor
@@ -269,5 +271,7 @@ Consulte [`.env.example`](./.env.example) para a lista completa. Principais par�
 | `DATABASE_URL` | `postgresql://wagering:wagering_secret@localhost:5432/wagering_db` | String de conexão do PostgreSQL |
 | `DB_LOCK_TIMEOUT_MS` | `2000` | Timeout máximo aguardando lock pessimista de carteira |
 | `SQS_ENDPOINT` | `http://localhost:4566` | Endpoint do MiniStack / LocalStack / AWS SQS |
-| `AUTH_MODE` | `noop` | `jwks` (validação OIDC externa via JWKS) ou `noop` (atalho explícito de dev/teste) |
+| `AUTH_MODE` | `noop` | `jwks` (validação OIDC externa via JWKS) ou `noop` (atalho explícito de dev/teste; em `NODE_ENV=production` requer `ALLOW_INSECURE_NOOP_AUTH=true`) |
+| `ALLOW_INSECURE_NOOP_AUTH` | `false` | Opt-in explícito para permitir `AUTH_MODE=noop` com `NODE_ENV=production` (usado apenas no demo em containers) |
+| `WORKER_HEALTH_PORT` | *(opcional)* | Porta HTTP mínima (`/health/live`, `/health/ready`) para instâncias dedicadas de workers sem `api` em `APP_ROLES` |
 | `SUPPORTED_CURRENCIES` | `BRL,USD,EUR` | Lista ISO-4217 habilitada |

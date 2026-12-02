@@ -11,6 +11,7 @@ import {
   WagerTransaction,
   WagerTransactionKind,
   WagerTransactionProcessed,
+  WagerTransactionRejected,
   WagerTransactionStatus,
 } from "../../src/domain";
 
@@ -214,5 +215,47 @@ describe("WagerTransaction, Canonical Hash & Messaging Entities (§6.3, §6.5, �
 
     expect(caught).toBeInstanceOf(DomainInvariantError);
     expect((caught as DomainInvariantError).code).toBe("UNEXPECTED_REFERENCE_TRANSACTION");
+  });
+
+  it("transitions to terminal FAILED state via fail() and blocks subsequent mutations", () => {
+    const tx = WagerTransaction.create({
+      id: "tx-fail-1",
+      providerId: "provider-a",
+      externalTransactionId: "ext-fail-1",
+      idempotencyKey: "provider-a:ext-fail-1",
+      payloadHash: "sha256:fail-1",
+      walletId: "w-1",
+      playerId: "p-1",
+      roundId: "r-1",
+      gameId: "g-1",
+      kind: WagerTransactionKind.Bet,
+      money: Money.from({ amount: "15.00", currency: "BRL" }),
+    });
+
+    const failedAt = new Date("2026-12-02T12:00:00.000Z");
+    tx.fail(FailureCode.PermanentInfrastructureFailure, failedAt);
+
+    expect(tx.status).toBe(WagerTransactionStatus.Failed);
+    expect(tx.failureCode).toBe(FailureCode.PermanentInfrastructureFailure);
+    expect(tx.processedAt).toEqual(failedAt);
+    expect(tx.isTerminal()).toBe(true);
+
+    const rejectedEvent = WagerTransactionRejected.from(tx, {
+      eventId: "evt-fail-1",
+      correlationId: "corr-fail-1",
+      occurredAt: failedAt,
+    });
+    expect(rejectedEvent.eventType).toBe("WagerTransactionRejected");
+    expect(rejectedEvent.data.transactionId).toBe("tx-fail-1");
+    expect(rejectedEvent.data.failureCode).toBe(FailureCode.PermanentInfrastructureFailure);
+
+    expect(() =>
+      tx.markProcessed(undefined, Money.from({ amount: "100.00", currency: "BRL" })),
+    ).toThrow(InvalidTransactionStateError);
+    expect(() => tx.reject(FailureCode.InsufficientFunds)).toThrow(InvalidTransactionStateError);
+    expect(() => tx.markPendingReference()).toThrow(InvalidTransactionStateError);
+    expect(() => tx.fail(FailureCode.PermanentInfrastructureFailure)).toThrow(
+      InvalidTransactionStateError,
+    );
   });
 });

@@ -37,6 +37,7 @@ const EnvSchema = z.object({
   PENDING_REF_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(10),
   PENDING_REF_TTL_SECONDS: z.coerce.number().int().min(10).default(1800),
   WORKERS_AUTO_START: z.enum(["true", "false"]).optional(),
+  WORKER_HEALTH_PORT: z.coerce.number().int().min(1).max(65535).optional(),
 
   AUTH_MODE: z.enum(["jwks", "noop"]).default("noop"),
   AUTH_JWKS_URI: z.string().url().optional(),
@@ -63,6 +64,10 @@ export function loadAppEnv(raw: NodeJS.ProcessEnv = process.env): AppEnv {
   }
 
   const parsed = EnvSchema.parse(raw);
+
+  if (parsed.NODE_ENV === "production" && !raw.DATABASE_URL?.trim()) {
+    throw new Error("DATABASE_URL must be explicitly provided when NODE_ENV=production");
+  }
 
   if (
     parsed.AUTH_MODE === "jwks" &&

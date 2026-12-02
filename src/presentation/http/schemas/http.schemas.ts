@@ -8,8 +8,10 @@ import { WagerTransactionKind } from "../../../domain";
 export const MoneyHttpSchema = z
   .object({
     amount: z.string({
-      required_error: "Monetary amount must be a decimal string (e.g. \"25.00\")",
-      invalid_type_error: "Monetary amount must be a string, never a JSON number",
+      error: (issue) =>
+        issue.input === undefined
+          ? 'Monetary amount must be a decimal string (e.g. "25.00")'
+          : "Monetary amount must be a string, never a JSON number",
     }),
     currency: z.string().trim().length(3),
   })

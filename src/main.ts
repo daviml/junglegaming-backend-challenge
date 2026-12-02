@@ -1,9 +1,12 @@
 import "reflect-metadata";
+import { createServer } from "node:http";
 import { NestFactory } from "@nestjs/core";
 import type { NestExpressApplication } from "@nestjs/platform-express";
 import { AppModule } from "./app.module";
 import { loadAppEnv } from "./infrastructure/config/env.config";
+import { SqsService } from "./infrastructure/messaging/sqs.service";
 import { StructuredLogger } from "./infrastructure/observability/structured-logger.service";
+import { DatabaseService } from "./infrastructure/persistence/database.service";
 
 async function bootstrap(): Promise<void> {
   const env = loadAppEnv();
@@ -40,9 +43,91 @@ async function bootstrap(): Promise<void> {
     });
   } else {
     await app.init();
-    logger.info("Wagering Processor worker initialized without HTTP listener", {
-      roles: Array.from(env.rolesSet),
-    });
+
+    if (env.WORKER_HEALTH_PORT !== undefined) {
+      const database = app.get(DatabaseService);
+      const sqs = app.get(SqsService);
+
+      const healthServer = createServer(async (req, res) => {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Cache-Control", "no-store");
+
+        const pathname = (req.url ?? "/").split("?")[0];
+
+        if (req.method === "GET" && pathname === "/health/live") {
+          res.statusCode = 200;
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              timestamp: new Date().toISOString(),
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "GET" && pathname === "/health/ready") {
+          try {
+            const [postgresOk, sqsOk] = await Promise.all([
+              database.ping(),
+              sqs.ping(),
+            ]);
+            const ready = postgresOk && sqsOk;
+            res.statusCode = ready ? 200 : 503;
+            res.end(
+              JSON.stringify({
+                status: ready ? "ready" : "degraded",
+                checks: {
+                  postgres: postgresOk ? "up" : "unavailable",
+                  sqs: sqsOk ? "up" : "unavailable",
+                },
+                timestamp: new Date().toISOString(),
+              }),
+            );
+          } catch {
+            res.statusCode = 503;
+            res.end(
+              JSON.stringify({
+                status: "degraded",
+                checks: {
+                  postgres: "unavailable",
+                  sqs: "unavailable",
+                },
+                timestamp: new Date().toISOString(),
+              }),
+            );
+          }
+          return;
+        }
+
+        res.statusCode = 404;
+        res.end(JSON.stringify({ code: "NOT_FOUND", message: "Not Found" }));
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        healthServer.once("error", reject);
+        healthServer.listen(env.WORKER_HEALTH_PORT, "0.0.0.0", () => {
+          healthServer.off("error", reject);
+          resolve();
+        });
+      });
+
+      const closeHealthServer = () => {
+        healthServer.closeIdleConnections?.();
+        healthServer.close();
+      };
+      process.once("SIGTERM", closeHealthServer);
+      process.once("SIGINT", closeHealthServer);
+
+      logger.info("Wagering Processor worker initialized with HTTP healthcheck probe", {
+        workerHealthPort: env.WORKER_HEALTH_PORT,
+        roles: Array.from(env.rolesSet),
+      });
+    } else {
+      logger.info("Wagering Processor worker initialized without HTTP listener", {
+        roles: Array.from(env.rolesSet),
+      });
+    }
   }
 }
 
